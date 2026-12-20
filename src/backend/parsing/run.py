@@ -281,11 +281,24 @@ def _merge_xlsx_sheets(
     order = 0
     ordered_names = list(insp.sheet_order) + [s for s in blocks_by_sheet if s not in insp.sheet_order]
     for sname in ordered_names:
-        for blk in blocks_by_sheet.get(sname, []):
+        sheet_id_remap: dict[str, str] = {}
+        sheet_list = blocks_by_sheet.get(sname, [])
+        for blk in sheet_list:
+            old_id = str(blk.get("id") or "")
             order += 1
-            blk["id"] = f"b_{order:04d}"
+            new_id = f"b_{order:04d}"
+            if old_id and old_id != "b_0000":
+                sheet_id_remap[old_id] = new_id
+            blk["id"] = new_id
             blk["order"] = order
             merged_blocks.append(blk)
+        if sheet_id_remap:
+            for blk in sheet_list:
+                payload = blk.get("payload")
+                if isinstance(payload, dict) and payload.get("parent_table_id"):
+                    mapped = sheet_id_remap.get(str(payload["parent_table_id"]))
+                    if mapped:
+                        payload["parent_table_id"] = mapped
     unify_ms += _ms(t_m)
 
     _emit(on_progress, "core", "unify", f"Merged {len(merged_blocks)} blocks across {len(ordered_names)} sheet(s)")

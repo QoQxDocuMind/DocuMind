@@ -35,9 +35,21 @@ def normalize_structure(
         blocks = merge_multipage_tables(blocks, pages_meta=pages_meta)
     blocks = merge_formula_numbers(blocks)
     blocks = assign_heading_levels(blocks)
+    id_remap: dict[str, str] = {}
     for idx, blk in enumerate(blocks, start=1):
+        old_id = str(blk.get("id") or "")
+        new_id = f"b_{idx:04d}"
+        if old_id:
+            id_remap[old_id] = new_id
         blk["order"] = idx
-        blk["id"] = f"b_{idx:04d}"
+        blk["id"] = new_id
+    if id_remap:
+        for blk in blocks:
+            payload = blk.get("payload")
+            if isinstance(payload, dict) and payload.get("parent_table_id"):
+                mapped = id_remap.get(str(payload["parent_table_id"]))
+                if mapped:
+                    payload["parent_table_id"] = mapped
     blocks = link_captions(blocks, pages_meta=pages_meta)
     blocks = promote_footnotes(blocks, pages_meta=pages_meta)
     return blocks
