@@ -62,13 +62,17 @@ export function App() {
     return () => window.clearInterval(timer);
   }, [hasProcessing, fetchDocuments]);
 
-  const handleUploadFiles = async (files: File[], doEnrich: boolean) => {
+  const handleUploadFiles = async (
+    files: File[],
+    doEnrich: boolean,
+    doAnnotate: boolean,
+  ) => {
     setIsUploading(true);
     setUploadError(null);
     try {
       const created: DocumentRecord[] = [];
       for (const file of files) {
-        const rec = await api.uploadDocument(file, doEnrich);
+        const rec = await api.uploadDocument(file, doEnrich, doAnnotate);
         created.push(rec);
       }
       setDocuments((prev) => {

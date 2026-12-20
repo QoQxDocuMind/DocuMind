@@ -63,15 +63,21 @@ class DoclingParseResult:
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
-def parse_with_docling(input_path: str | Path) -> DoclingParseResult:
+def parse_with_docling(input_path: str | Path, *, do_annotate: bool = True) -> DoclingParseResult:
     """Parse a clean `.docx`/`.xlsx`/`.pptx`/`.md`/`.html` file and save JSON in the same directory."""
     src = Path(input_path).resolve()
     if not src.exists():
         raise FileNotFoundError(f"Input file not found: {src}")
 
     converter = _get_converter()
-    enable_strike = os.getenv("ENABLE_STRIKETHROUGH", "1").strip().lower() not in ("0", "false", "off")
-    enable_notes = os.getenv("ENABLE_NOTES", "1").strip().lower() not in ("0", "false", "off")
+    strike_raw = os.getenv("ENABLE_ANNOTATE_STRIKETHROUGH")
+    if strike_raw is None:
+        strike_raw = os.getenv("ENABLE_STRIKETHROUGH", "1")
+    notes_raw = os.getenv("ENABLE_ANNOTATE_NOTES")
+    if notes_raw is None:
+        notes_raw = os.getenv("ENABLE_NOTES", "1")
+    enable_strike = do_annotate and strike_raw.strip().lower() not in ("0", "false", "off")
+    enable_notes = do_annotate and notes_raw.strip().lower() not in ("0", "false", "off")
     with ExitStack() as stack:
         docling_src = src
         if enable_strike:

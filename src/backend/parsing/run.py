@@ -57,6 +57,15 @@ def _emit(cb: ProgressCallback | None, stage: str, action: str, message: str) ->
         cb(stage, action, message)
 
 
+def _env_enabled(primary: str, legacy: str | None = None) -> bool:
+    raw = os.getenv(primary)
+    if raw is None and legacy:
+        raw = os.getenv(legacy)
+    if raw is None:
+        return True
+    return raw.strip().lower() not in ("0", "false", "off")
+
+
 def _ms(start: float) -> int:
     return round((time.perf_counter() - start) * 1000)
 
@@ -146,6 +155,8 @@ def _align_xlsx_preview_pages(
 def _merge_xlsx_sheets(
     insp: InspectionResult,
     on_progress: ProgressCallback | None = None,
+    *,
+    do_annotate: bool = True,
 ) -> tuple[dict[str, Any], int, int]:
     """Parse clean XLSX sheets via Docling and dirty sheet PDFs via PaddleOCR-VL, then merge in original sheet order."""
     blocks_by_sheet: dict[str, list[dict[str, Any]]] = {}
@@ -156,7 +167,7 @@ def _merge_xlsx_sheets(
     if insp.target_format == "xlsx" and insp.output_path.exists():
         _emit(on_progress, "core", "parse", "Parsing clean XLSX sheets via Docling...")
         t_p = time.perf_counter()
-        doc_res = parse_with_docling(insp.output_path)
+        doc_res = parse_with_docling(insp.output_path, do_annotate=do_annotate)
         parse_ms += _ms(t_p)
         t_u = time.perf_counter()
         u_clean = from_docling(
@@ -301,6 +312,7 @@ def parse(
     *,
     outputs_root: str | Path = "outputs",
     do_enrich: bool = True,
+    do_annotate: bool = True,
     do_render: bool = True,
     show_page_markers: bool = True,
     on_progress: ProgressCallback | None = None,
@@ -343,7 +355,9 @@ def parse(
 
     # 2. Core parser + Unify into Unified Schema v1.0.0
     if insp_res.sheet_order:
-        unified, parse_ms, unify_ms = _merge_xlsx_sheets(insp_res, on_progress=on_progress)
+        unified, parse_ms, unify_ms = _merge_xlsx_sheets(
+            insp_res, on_progress=on_progress, do_annotate=do_annotate
+        )
     elif insp_res.target_format == "pdf":
         _emit(on_progress, "core", "parse", "Parsing PDF via PaddleOCR-VL...")
         t0 = time.perf_counter()
@@ -373,7 +387,7 @@ def parse(
     else:
         _emit(on_progress, "core", "parse", f"Parsing {insp_res.target_format.upper()} via Docling...")
         t0 = time.perf_counter()
-        doc_res = parse_with_docling(insp_res.output_path)
+        doc_res = parse_with_docling(insp_res.output_path, do_annotate=do_annotate)
         parse_ms = _ms(t0)
         t0 = time.perf_counter()
         unified = from_docling(
@@ -420,36 +434,39 @@ def parse(
         "cost_usd": 0.0,
     }
     t0 = time.perf_counter()
-    if os.getenv("ENABLE_XLSX_ANNOTATE", "1").strip().lower() not in ("0", "false", "off"):
-        if insp_res.source_path.suffix.lower() == ".xlsx":
-            run_xlsx_annotate(
+    if not do_annotate:
+        _emit(on_progress, "post", "annotate", "Skipped annotation (do_annotate=False)")
+    else:
+        if _env_enabled("ENABLE_ANNOTATE_XLSX", "ENABLE_XLSX_ANNOTATE"):
+            if insp_res.source_path.suffix.lower() == ".xlsx":
+                run_xlsx_annotate(
+                    unified_json_path,
+                    source_path=insp_res.source_path,
+                    on_progress=on_progress,
+                )
+        if _env_enabled("ENABLE_ANNOTATE_NOTES", "ENABLE_NOTES"):
+            notes_pdf: Path | None = None
+            if insp_res.target_format == "pdf" and insp_res.output_path.exists():
+                notes_pdf = insp_res.output_path
+            elif (doc_dir / f"{stem}_dirty.pdf").exists():
+                notes_pdf = doc_dir / f"{stem}_dirty.pdf"
+            run_notes(
                 unified_json_path,
                 source_path=insp_res.source_path,
+                pdf_path=notes_pdf,
                 on_progress=on_progress,
             )
-    if os.getenv("ENABLE_NOTES", "1").strip().lower() not in ("0", "false", "off"):
-        notes_pdf: Path | None = None
-        if insp_res.target_format == "pdf" and insp_res.output_path.exists():
-            notes_pdf = insp_res.output_path
-        elif (doc_dir / f"{stem}_dirty.pdf").exists():
-            notes_pdf = doc_dir / f"{stem}_dirty.pdf"
-        run_notes(
-            unified_json_path,
-            source_path=insp_res.source_path,
-            pdf_path=notes_pdf,
-            on_progress=on_progress,
-        )
-    if os.getenv("ENABLE_STRIKETHROUGH", "1").strip().lower() not in ("0", "false", "off"):
-        st_stats = run_strikethrough(unified_json_path, on_progress=on_progress, usage_out=annotate_usage)
-        found_cnt = st_stats["xml_updated"] + st_stats["direct_wrapped"] + st_stats["vision_annotated"]
-        if found_cnt:
-            _emit(
-                on_progress,
-                "post",
-                "annotate",
-                f"Annotated strikethrough in {found_cnt} block(s) "
-                f"(xml={st_stats['xml_updated']}, vec={st_stats['direct_wrapped']}, vlm={st_stats['vision_annotated']})",
-            )
+        if _env_enabled("ENABLE_ANNOTATE_STRIKETHROUGH", "ENABLE_STRIKETHROUGH"):
+            st_stats = run_strikethrough(unified_json_path, on_progress=on_progress, usage_out=annotate_usage)
+            found_cnt = st_stats["xml_updated"] + st_stats["direct_wrapped"] + st_stats["vision_annotated"]
+            if found_cnt:
+                _emit(
+                    on_progress,
+                    "post",
+                    "annotate",
+                    f"Annotated strikethrough in {found_cnt} block(s) "
+                    f"(xml={st_stats['xml_updated']}, vec={st_stats['direct_wrapped']}, vlm={st_stats['vision_annotated']})",
+                )
     annotate_ms = _ms(t0)
 
     enrich_usage: dict[str, Any] = {
@@ -462,7 +479,7 @@ def parse(
         "cost_usd": 0.0,
     }
     t0 = time.perf_counter()
-    enable_enrich_env = os.getenv("ENABLE_ENRICH", "1").strip().lower() not in ("0", "false", "off")
+    enable_enrich_env = _env_enabled("ENABLE_ENRICH")
     if do_enrich and enable_enrich_env:
         enrich(unified_json_path, on_progress=on_progress, usage_out=enrich_usage)
     else:

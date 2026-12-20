@@ -270,14 +270,20 @@ def _rewrite_preview_images(md: str, doc_id: str, base_url: str = "") -> str:
     return out
 
 
-def _run_parse_job(doc_id: str, input_path: Path, do_enrich: bool) -> None:
+def _run_parse_job(doc_id: str, input_path: Path, do_enrich: bool, do_annotate: bool = True) -> None:
     t0 = time.perf_counter()
 
     def _on_progress(stage: str, action: str, message: str) -> None:
         _append_log(doc_id, stage, action, message)
 
     try:
-        res = parse(input_path, outputs_root=OUTPUTS_DIR, do_enrich=do_enrich, on_progress=_on_progress)
+        res = parse(
+            input_path,
+            outputs_root=OUTPUTS_DIR,
+            do_enrich=do_enrich,
+            do_annotate=do_annotate,
+            on_progress=_on_progress,
+        )
         elapsed = time.perf_counter() - t0
         tok_total = (res.metrics.get("tokens") or {}).get("total", 0)
         cost_usd = float(res.metrics.get("cost_usd") or 0.0)
@@ -336,6 +342,7 @@ def health() -> dict[str, str]:
 async def upload_document(
     file: UploadFile = File(...),
     do_enrich: bool = Form(True),
+    do_annotate: bool = Form(True),
 ) -> dict[str, Any]:
     if not file.filename:
         raise HTTPException(status_code=400, detail="Missing filename")
@@ -354,13 +361,14 @@ async def upload_document(
         status="processing",
         stage="pre",
         do_enrich=do_enrich,
+        do_annotate=do_annotate,
         red_flags=[],
         logs=[{"ts": now, "stage": "pre", "action": "upload", "message": f"Uploaded {file.filename}"}],
         error=None,
         created_at=now,
         finished_at=None,
     )
-    _executor.submit(_run_parse_job, doc_id, saved_path, do_enrich)
+    _executor.submit(_run_parse_job, doc_id, saved_path, do_enrich, do_annotate)
     return _decorate_record(rec)
 
 

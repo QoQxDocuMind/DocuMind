@@ -15,7 +15,11 @@ interface UploadViewProps {
   documents: DocumentRecord[];
   isUploading: boolean;
   uploadError: string | null;
-  onUploadFiles: (files: File[], doEnrich: boolean) => Promise<void>;
+  onUploadFiles: (
+    files: File[],
+    doEnrich: boolean,
+    doAnnotate: boolean,
+  ) => Promise<void>;
   onRefresh: () => void;
   onOpenDocument: (docId: string) => void;
   onDeleteDocument: (docId: string) => Promise<void>;
@@ -94,6 +98,7 @@ export function UploadView({
 }: UploadViewProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
+  const [doAnnotate, setDoAnnotate] = useState(true);
   const [doEnrich, setDoEnrich] = useState(true);
   const [dragOver, setDragOver] = useState(false);
   const [expandedLogs, setExpandedLogs] = useState<Record<string, boolean>>({});
@@ -106,7 +111,7 @@ export function UploadView({
 
   const handleSubmit = async () => {
     if (!selectedFiles.length) return;
-    await onUploadFiles(selectedFiles, doEnrich);
+    await onUploadFiles(selectedFiles, doEnrich, doAnnotate);
     setSelectedFiles([]);
     if (inputRef.current) inputRef.current.value = "";
   };
@@ -176,18 +181,33 @@ export function UploadView({
 
           {/* Options & Submit Bar */}
           <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#e7e7e7] bg-[#f7f7f8] px-4 py-3">
-            <label className="flex cursor-pointer items-center gap-2 text-xs text-[#171717]">
-              <input
-                type="checkbox"
-                checked={doEnrich}
-                onChange={(e) => setDoEnrich(e.target.checked)}
-                className="h-3.5 w-3.5 rounded accent-[#7b35d8]"
-              />
-              <span className="font-medium">VLM Enrichment</span>
-              <span className="text-[#777777]">
-                (Figure, Table & Formula)
-              </span>
-            </label>
+            <div className="flex flex-col gap-2">
+              <label className="flex cursor-pointer items-center gap-2 text-xs text-[#171717]">
+                <input
+                  type="checkbox"
+                  checked={doAnnotate}
+                  onChange={(e) => setDoAnnotate(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded accent-[#7b35d8]"
+                />
+                <span className="font-medium">Annotate</span>
+                <span className="text-[#777777]">
+                  (xlsx, notes &amp; strikethrough)
+                </span>
+              </label>
+
+              <label className="flex cursor-pointer items-center gap-2 text-xs text-[#171717]">
+                <input
+                  type="checkbox"
+                  checked={doEnrich}
+                  onChange={(e) => setDoEnrich(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded accent-[#7b35d8]"
+                />
+                <span className="font-medium">Enrich</span>
+                <span className="text-[#777777]">
+                  (figure, table &amp; formula)
+                </span>
+              </label>
+            </div>
 
             {selectedFiles.length > 0 && (
               <div className="flex flex-wrap items-center gap-3">
