@@ -235,9 +235,16 @@ def _decorate_record(rec: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_HTML_IMG_TAG_RE = re.compile(
+    r"""<img\b[^>]*\bsrc=["']([^"']+)["'][^>]*>""",
+    re.IGNORECASE,
+)
+
+
 def _rewrite_preview_images(md: str, doc_id: str, base_url: str = "") -> str:
     # Always emit root-relative `/files/...` URLs so Vite proxy works both locally and inside Docker (`backend:8000`).
     prefix = f"/files/{quote(doc_id)}/"
+    doc_dir = OUTPUTS_DIR / doc_id
 
     def _repl(match: re.Match[str]) -> str:
         alt, raw_path, title = match.group(1), match.group(2), match.group(3)
@@ -247,7 +254,20 @@ def _rewrite_preview_images(md: str, doc_id: str, base_url: str = "") -> str:
         url = prefix + quote(norm, safe="/")
         return f"![{alt}]({url} {title})" if title else f"![{alt}]({url})"
 
-    return _MD_IMG_RE.sub(_repl, md)
+    def _repl_html(match: re.Match[str]) -> str:
+        raw_path = match.group(1).strip()
+        if raw_path.startswith(("http://", "https://", "data:", "/")):
+            return match.group(0)
+        norm = raw_path.replace("\\", "/").lstrip("./")
+        if not (doc_dir / norm).is_file():
+            return "[Image]"
+        url = prefix + quote(norm, safe="/")
+        return f'<img src="{url}" alt="Image" />'
+
+    out = _MD_IMG_RE.sub(_repl, md)
+    if "<img" in out.lower():
+        out = _HTML_IMG_TAG_RE.sub(_repl_html, out)
+    return out
 
 
 def _run_parse_job(doc_id: str, input_path: Path, do_enrich: bool) -> None:
