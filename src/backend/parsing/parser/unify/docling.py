@@ -25,25 +25,29 @@ from backend.parsing.post_processing.annotate.xlsx.location import (
     union_a1_addresses,
 )
 
-_XLSX_FLOAT_NOISE_RE = re.compile(r"^[+-]?\d+\.\d{10,}$")
+_XLSX_FLOAT_NOISE_RE = re.compile(r"^([+-]?\d+\.\d{10,})(%?)$")
 
 
 def _clean_xlsx_float_noise(text: str) -> str:
     """Strip IEEE-754 binary64 float noise from raw Excel XML cell values (e.g. `142.80000000000001` -> `142.8`)."""
-    if not text or "." not in text or not _XLSX_FLOAT_NOISE_RE.match(text):
+    if not text or "." not in text:
         return text
-    frac = text.split(".", 1)[1]
+    m = _XLSX_FLOAT_NOISE_RE.match(text)
+    if not m:
+        return text
+    num_s, suffix = m.group(1), m.group(2)
+    frac = num_s.split(".", 1)[1]
     if "00000" not in frac and "99999" not in frac:
         return text
     try:
         from decimal import Decimal
 
-        val = float(text)
+        val = float(num_s)
         rounded = Decimal(f"{val:.12g}")
         out = format(rounded, "f")
         if "." in out:
             out = out.rstrip("0").rstrip(".")
-        return out
+        return out + suffix
     except Exception:
         return text
 
@@ -174,7 +178,8 @@ def from_docling(
         p0 = prov_list[0] if prov_list else {}
         bbox_obj = p0.get("bbox")
         bbox = None
-        if isinstance(bbox_obj, dict):
+        # Docling's XLSX bbox uses Excel cell indices (col/row), not PDF coordinates — omit to avoid bogus UI overlays.
+        if isinstance(bbox_obj, dict) and source_format != "xlsx":
             bbox = [bbox_obj.get("l", 0), bbox_obj.get("t", 0), bbox_obj.get("r", 0), bbox_obj.get("b", 0)]
         return {
             "page_no": p0.get("page_no"),

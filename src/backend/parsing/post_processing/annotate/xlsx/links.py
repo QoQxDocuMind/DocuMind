@@ -398,44 +398,66 @@ def link_xlsx_blocks(
 
     charts_by_sheet: dict[str, list[dict[str, Any]]] = charts_data.get("by_sheet") or {}
 
+    # 1. Chart -> Figure 1-to-1 matching by highest IoU (avoids adjacent diagrams grazing a chart edge)
+    figures_by_sheet: dict[str, list[tuple[dict[str, Any], tuple[int, int, int, int]]]] = {}
     for blk in blocks:
-        bid = str(blk.get("id") or "")
-        btype = str(blk.get("type") or "")
+        if blk.get("type") != "figure":
+            continue
         loc = (blk.get("provenance") or {}).get("location")
         if not isinstance(loc, dict) or loc.get("kind") != "sheet":
             continue
         sh = str(loc.get("sheet") or "")
-        addr = str(loc.get("address") or "")
-        blk_bounds = parse_a1_range(addr)
-        payload = blk.setdefault("payload", {})
+        fb = parse_a1_range(str(loc.get("address") or ""))
+        if sh and fb is not None:
+            figures_by_sheet.setdefault(sh, []).append((blk, fb))
 
-        # 1. Chart (`figure` block) -> native chart metadata + `source_table_ids`
-        if btype == "figure" and blk_bounds is not None and sh in charts_by_sheet:
-            best_chart: tuple[float, dict[str, Any]] | None = None
-            for ch in charts_by_sheet[sh]:
-                c_addr = ch.get("address")
-                c_bounds = parse_a1_range(c_addr) if c_addr else None
-                if c_bounds is not None and _bounds_overlap(blk_bounds, c_bounds):
-                    iou = _bounds_iou(blk_bounds, c_bounds)
-                    if best_chart is None or iou > best_chart[0]:
-                        best_chart = (iou, ch)
-            if best_chart is not None:
-                ch = best_chart[1]
-                src_tbl_ids: list[str] = []
-                for sr in ch.get("source_ranges") or []:
-                    for tid in _find_tables(sr["sheet"], sr["address"], exclude_id=bid):
-                        if tid not in src_tbl_ids:
-                            src_tbl_ids.append(tid)
-                chart_entry: dict[str, Any] = {
-                    "chart_type": ch["chart_type"],
-                    "title": ch["title"],
-                    "source_refs": ch["source_refs"],
-                    "source_table_ids": src_tbl_ids,
-                    "series": ch["series"],
-                }
-                payload["xlsx_chart"] = chart_entry
-                if src_tbl_ids:
-                    chart_links += 1
+    for sh, sheet_charts in charts_by_sheet.items():
+        sheet_figs = figures_by_sheet.get(sh) or []
+        if not sheet_figs:
+            continue
+        pairs: list[tuple[float, int, int]] = []
+        for c_idx, ch in enumerate(sheet_charts):
+            c_addr = ch.get("address")
+            c_bounds = parse_a1_range(c_addr) if c_addr else None
+            if c_bounds is None:
+                continue
+            for f_idx, (_, fb) in enumerate(sheet_figs):
+                if _bounds_overlap(fb, c_bounds):
+                    pairs.append((_bounds_iou(fb, c_bounds), c_idx, f_idx))
+        pairs.sort(key=lambda t: t[0], reverse=True)
+        used_charts: set[int] = set()
+        used_figs: set[int] = set()
+        for _, c_idx, f_idx in pairs:
+            if c_idx in used_charts or f_idx in used_figs:
+                continue
+            used_charts.add(c_idx)
+            used_figs.add(f_idx)
+            ch = sheet_charts[c_idx]
+            blk = sheet_figs[f_idx][0]
+            bid = str(blk.get("id") or "")
+            src_tbl_ids: list[str] = []
+            for sr in ch.get("source_ranges") or []:
+                for tid in _find_tables(sr["sheet"], sr["address"], exclude_id=bid):
+                    if tid not in src_tbl_ids:
+                        src_tbl_ids.append(tid)
+            payload = blk.setdefault("payload", {})
+            payload["xlsx_chart"] = {
+                "chart_type": ch["chart_type"],
+                "title": ch["title"],
+                "source_refs": ch["source_refs"],
+                "source_table_ids": src_tbl_ids,
+                "series": ch["series"],
+            }
+            if src_tbl_ids:
+                chart_links += 1
+
+    for blk in blocks:
+        bid = str(blk.get("id") or "")
+        loc = (blk.get("provenance") or {}).get("location")
+        if not isinstance(loc, dict) or loc.get("kind") != "sheet":
+            continue
+        sh = str(loc.get("sheet") or "")
+        payload = blk.setdefault("payload", {})
 
         ann = payload.get("xlsx_annotations")
         if not isinstance(ann, dict):

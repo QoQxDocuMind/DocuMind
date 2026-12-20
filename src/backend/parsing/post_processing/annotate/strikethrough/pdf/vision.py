@@ -76,6 +76,8 @@ def crop_block_image(
     if page_idx < 0 or page_idx >= len(pdf_doc):
         return None
     if page_idx not in page_cache:
+        if len(page_cache) >= 3:
+            page_cache.pop(next(iter(page_cache)))
         page_cache[page_idx] = pdf_doc[page_idx].render(scale=2.0).to_pil().convert("RGB")
     pil_img = page_cache[page_idx]
     iw, ih = pil_img.size

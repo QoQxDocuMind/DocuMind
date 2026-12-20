@@ -358,6 +358,11 @@ class WorkbookEvaluator:
                 err = _ExcelError("#CIRCULAR!")
                 self._cache[key] = err
                 raise err
+            if len(self._visiting) >= 64:
+                cached_raw = (self.raw_values.get(sheet) or {}).get((col, row))
+                if cached_raw is not None:
+                    return cached_raw
+                raise _UnsupportedFormula("max_depth")
             self._visiting.add(key)
             try:
                 raw_expr = f_map[(col, row)]
@@ -379,6 +384,10 @@ class WorkbookEvaluator:
                                 continue
                             self._spill_cache[(sheet, col + dc, row + dr)] = val
                 return res
+            except RecursionError:
+                exc = _UnsupportedFormula("recursion_limit")
+                self._cache[key] = exc
+                raise exc
             except (_ExcelError, _UnsupportedFormula) as exc:
                 self._cache[key] = exc
                 raise

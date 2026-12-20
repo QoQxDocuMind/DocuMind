@@ -65,6 +65,8 @@ def _crop_pdf_figure(
     if page_idx < 0 or page_idx >= len(pdf_doc):
         return ""
     if page_idx not in page_cache:
+        if len(page_cache) >= 3:
+            page_cache.pop(next(iter(page_cache)))
         page_cache[page_idx] = pdf_doc[page_idx].render(scale=2.0).to_pil().convert("RGB")
     pil_img = page_cache[page_idx]
     a = angle % 360
@@ -215,16 +217,25 @@ def _merge_paddle_reading_order(res_list: list[dict[str, Any]]) -> list[dict[str
     return _merge_paddle_reading_order_band(res_list)
 
 
+def _block_id_sort_key(bid: Any) -> tuple[int, int, str]:
+    if isinstance(bid, int) and not isinstance(bid, bool):
+        return (0, bid, "")
+    s = str(bid or "")
+    if s.isdigit():
+        return (0, int(s), "")
+    return (1, 0, s)
+
+
 def _merge_paddle_reading_order_band(res_list: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Order PaddleOCR-VL blocks within a single horizontal band by `block_order` + 2D geometry."""
     ordered = sorted(
         (b for b in res_list if b.get("block_order") is not None),
-        key=lambda b: (b["block_order"], b.get("block_id", 0)),
+        key=lambda b: (b["block_order"], _block_id_sort_key(b.get("block_id", 0))),
     )
     unordered = sorted(
         (b for b in res_list if b.get("block_order") is None),
         key=lambda b: (
-            b.get("block_id", 0),
+            _block_id_sort_key(b.get("block_id", 0)),
             float(b["block_bbox"][1]) if isinstance(b.get("block_bbox"), (list, tuple)) and len(b["block_bbox"]) == 4 else 10**9,
         ),
     )
