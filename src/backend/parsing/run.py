@@ -70,12 +70,68 @@ def _ms(start: float) -> int:
     return round((time.perf_counter() - start) * 1000)
 
 
+def _build_mixed_xlsx_preview_pdf(
+    clean_xlsx_path: Path,
+    dirty_pdf_path: Path,
+    preview_pdf_path: Path,
+    sheet_order: tuple[str, ...],
+    dirty_sheet_ranges: tuple[tuple[str, int, int], ...],
+) -> tuple[list[tuple[str, int, int]], dict[int, int]]:
+    """Assemble `preview.pdf` in original `sheet_order` by copying dirty pages verbatim from `dirty.pdf`
+    (preserving 1-to-1 Paddle bbox geometry) and inserting smart-split clean sheet pages.
+
+    Returns `(final_sheet_ranges, dirty_page_remap)` where `dirty_page_remap[old_dirty_pno] = new_preview_pno`.
+    """
+    import tempfile
+    import pymupdf
+
+    dirty_by_sheet = {sname: (p0, p1) for sname, p0, p1 in dirty_sheet_ranges}
+    clean_by_sheet: dict[str, tuple[int, int]] = {}
+    final_ranges: list[tuple[str, int, int]] = []
+    dirty_page_remap: dict[int, int] = {}
+
+    with tempfile.TemporaryDirectory(prefix="xlsx_mixed_preview_") as td:
+        clean_pdf_path = Path(td) / "clean.pdf"
+        _, clean_ranges = convert_xlsx_to_smart_pdf_with_ranges(clean_xlsx_path, clean_pdf_path)
+        clean_by_sheet = {sname: (p0, p1) for sname, p0, p1 in clean_ranges}
+
+        clean_doc = pymupdf.open(str(clean_pdf_path))
+        dirty_doc = pymupdf.open(str(dirty_pdf_path))
+        out_doc = pymupdf.open()
+        try:
+            for sname in sheet_order:
+                if sname in dirty_by_sheet:
+                    dp0, dp1 = dirty_by_sheet[sname]
+                    new_p0 = len(out_doc) + 1
+                    out_doc.insert_pdf(dirty_doc, from_page=dp0 - 1, to_page=dp1 - 1)
+                    new_p1 = len(out_doc)
+                    final_ranges.append((sname, new_p0, new_p1))
+                    for offset in range(dp1 - dp0 + 1):
+                        dirty_page_remap[dp0 + offset] = new_p0 + offset
+                elif sname in clean_by_sheet:
+                    cp0, cp1 = clean_by_sheet[sname]
+                    new_p0 = len(out_doc) + 1
+                    out_doc.insert_pdf(clean_doc, from_page=cp0 - 1, to_page=cp1 - 1)
+                    new_p1 = len(out_doc)
+                    final_ranges.append((sname, new_p0, new_p1))
+            preview_pdf_path.parent.mkdir(parents=True, exist_ok=True)
+            out_doc.save(str(preview_pdf_path), garbage=3, deflate=True)
+        finally:
+            out_doc.close()
+            clean_doc.close()
+            dirty_doc.close()
+
+    return final_ranges, dirty_page_remap
+
+
 def _align_xlsx_preview_pages(
     unified_json_path: Path,
     preview_pdf_path: Path,
     sheet_ranges: list[tuple[str, int, int]],
+    *,
+    dirty_page_remap: dict[int, int] | None = None,
 ) -> None:
-    """Align XLSX block & comment `provenance.page_no` to the actual multi-page smart preview PDF."""
+    """Align XLSX block/comment `provenance.page_no` and `doc['pages']` to the actual multi-page preview PDF."""
     if not sheet_ranges or not unified_json_path.is_file() or not preview_pdf_path.is_file():
         return
     range_by_sheet = {sname: (p0, p1) for sname, p0, p1 in sheet_ranges}
@@ -94,6 +150,29 @@ def _align_xlsx_preview_pages(
 
     changed = False
     try:
+        # Remap `doc['pages']` from dirty.pdf numbering to preview.pdf numbering so Paddle pixel bboxes scale 1-to-1
+        if dirty_page_remap and isinstance(doc.get("pages"), list):
+            remapped_pages: dict[int, dict[str, Any]] = {}
+            for pm in doc["pages"]:
+                if not isinstance(pm, dict) or pm.get("page_no") is None:
+                    continue
+                old_pno = int(pm["page_no"])
+                new_pno = dirty_page_remap.get(old_pno, old_pno)
+                remapped_pages[new_pno] = {**pm, "page_no": new_pno}
+            if fitz_doc is not None:
+                for p_idx in range(len(fitz_doc)):
+                    pno = p_idx + 1
+                    if pno not in remapped_pages:
+                        rect = fitz_doc[p_idx].rect
+                        remapped_pages[pno] = {
+                            "page_no": pno,
+                            "width": round(float(rect.width)),
+                            "height": round(float(rect.height)),
+                        }
+            doc["pages"] = [remapped_pages[k] for k in sorted(remapped_pages)]
+            doc.setdefault("document", {})["num_pages"] = len(fitz_doc) if fitz_doc is not None else len(doc["pages"])
+            changed = True
+
         for blk in blocks:
             hpath = blk.get("heading_path") or []
             sname = hpath[0] if hpath else ""
@@ -101,6 +180,16 @@ def _align_xlsx_preview_pages(
                 continue
             p0, p1 = range_by_sheet[sname]
             prov = blk.setdefault("provenance", {})
+
+            # Preserve exact per-page Paddle coordinates using `dirty_page_remap`
+            if dirty_page_remap and prov.get("source_backend") == "pdf_paddle" and prov.get("page_no") is not None:
+                old_pno = int(prov["page_no"])
+                if old_pno in dirty_page_remap:
+                    new_pno = dirty_page_remap[old_pno]
+                    if prov.get("page_no") != new_pno:
+                        prov["page_no"] = new_pno
+                        changed = True
+                    continue
 
             if blk.get("type") == "comment" and p1 > p0 and fitz_doc is not None:
                 # Locate the exact page within [p0..p1] for comments on multi-page sheets
@@ -514,6 +603,20 @@ def parse(
             if ext == ".xlsx":
                 if dirty_pdf_path.exists() and not clean_xlsx_path.exists():
                     shutil.copyfile(dirty_pdf_path, preview_pdf_path)
+                elif dirty_pdf_path.exists() and clean_xlsx_path.exists() and insp_res.sheet_order:
+                    sheet_ranges, dirty_remap = _build_mixed_xlsx_preview_pdf(
+                        clean_xlsx_path,
+                        dirty_pdf_path,
+                        preview_pdf_path,
+                        insp_res.sheet_order,
+                        insp_res.sheet_page_ranges,
+                    )
+                    _align_xlsx_preview_pages(
+                        unified_json_path,
+                        preview_pdf_path,
+                        sheet_ranges,
+                        dirty_page_remap=dirty_remap,
+                    )
                 else:
                     _, sheet_ranges = convert_xlsx_to_smart_pdf_with_ranges(insp_res.source_path, preview_pdf_path)
                     _align_xlsx_preview_pages(unified_json_path, preview_pdf_path, sheet_ranges)

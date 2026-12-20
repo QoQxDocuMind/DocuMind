@@ -220,6 +220,23 @@ def append_sheet_pages_with_smart_split(src_doc, page_idx: int, out_doc) -> tupl
     return start_page, end_page
 
 
+def _read_xlsx_sheet_names_stdlib(src: Path) -> list[str]:
+    """Read worksheet names in workbook order via stdlib `zipfile` + `ElementTree`."""
+    import zipfile
+    from xml.etree import ElementTree as ET
+
+    ss_ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    with zipfile.ZipFile(src, "r") as zf:
+        if "xl/workbook.xml" not in zf.namelist():
+            return []
+        wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+        return [
+            sh.attrib["name"]
+            for sh in wb_root.findall(f".//{{{ss_ns}}}sheet")
+            if sh.attrib.get("name")
+        ]
+
+
 def convert_xlsx_to_smart_pdf_with_ranges(
     src: Path,
     dst: Path,
@@ -228,14 +245,9 @@ def convert_xlsx_to_smart_pdf_with_ranges(
     timeout: int = 120,
 ) -> tuple[Path, list[tuple[str, int, int]]]:
     """Export all sheets of an XLSX workbook into a smart-split PDF and return `(dst, [(sheet_name, p0, p1), ...])`."""
-    import openpyxl
     import pymupdf
 
-    wb = openpyxl.load_workbook(src, read_only=True, data_only=True)
-    try:
-        sheet_names = [ws.title for ws in wb.worksheets if ws.sheet_state == "visible"]
-    finally:
-        wb.close()
+    sheet_names = _read_xlsx_sheet_names_stdlib(src)
 
     dst.parent.mkdir(parents=True, exist_ok=True)
     sheet_ranges: list[tuple[str, int, int]] = []

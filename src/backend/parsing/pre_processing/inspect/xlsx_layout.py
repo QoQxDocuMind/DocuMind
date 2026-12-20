@@ -115,7 +115,7 @@ def _drawing_occupied_spans(
     for rel in rels_root.findall(f"{{{_PKG_REL_NS}}}Relationship"):
         rtype = (rel.attrib.get("Type") or "").lower()
         target = (rel.attrib.get("Target") or "").strip()
-        if "legacydrawing" in rtype:
+        if "legacydrawing" in rtype or "vmldrawing" in rtype or target.lower().endswith(".vml"):
             return used_cols, used_rows, True
         if "drawing" not in rtype or not target:
             continue
@@ -126,7 +126,10 @@ def _drawing_occupied_spans(
             norm = "xl/worksheets/" + norm
         if norm not in zin.namelist():
             continue
-        d_root = ET.fromstring(zin.read(norm))
+        try:
+            d_root = ET.fromstring(zin.read(norm))
+        except ET.ParseError:
+            return used_cols, used_rows, True
         if d_root.find(f"{{{_XDR_NS}}}absoluteAnchor") is not None:
             return used_cols, used_rows, True
 
@@ -447,11 +450,23 @@ def isolate_xlsx_sheet_preserving_drawings(src: Path, dst: Path, target_sheet: s
                     break
 
         ws_bytes: bytes | None = None
-        if target_ws_path and target_ws_path in zin.namelist():
+        if target_ws_path and target_ws_path in zin.namelist() and "chartsheets/" not in target_ws_path:
+            shared_strings = _load_shared_strings(zin)
+            visible_xfs, wrapped_xfs = _load_style_flags(zin)
             ws_root = ET.fromstring(zin.read(target_ws_path))
+            compact_worksheet_xml(
+                ws_root,
+                zin,
+                target_ws_path,
+                shared_strings=shared_strings,
+                visible_xfs=visible_xfs,
+                wrapped_xfs=wrapped_xfs,
+            )
             page_setup = _ensure_page_setup(ws_root)
-            page_setup.attrib["paperSize"] = "8"  # A3
-            page_setup.attrib["orientation"] = "landscape"
+            page_setup.attrib.clear()
+            page_setup.attrib["paperWidth"] = "420mm"
+            page_setup.attrib["paperHeight"] = "3500mm"
+            page_setup.attrib["orientation"] = "portrait"
             page_setup.attrib["fitToWidth"] = "1"
             page_setup.attrib["fitToHeight"] = "0"
             ws_bytes = ET.tostring(ws_root, encoding="utf-8", xml_declaration=True)
@@ -467,7 +482,7 @@ def isolate_xlsx_sheet_preserving_drawings(src: Path, dst: Path, target_sheet: s
                     zout.writestr(item.filename, zin.read(item.filename))
 
 
-def prepare_tall_paper_xlsx(src: Path, dst: Path) -> None:
+def prepare_tall_paper_xlsx(src: Path, dst: Path, *, unhide_all: bool = True) -> None:
     """Create a copy of `src` with compacted blank gaps and tall continuous paper (`420mm x 3500mm`, `fitToWidth=1`)."""
     _register_ss_namespaces()
     with zipfile.ZipFile(src, "r") as zin, zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED) as zout:
@@ -477,7 +492,13 @@ def prepare_tall_paper_xlsx(src: Path, dst: Path) -> None:
             data = zin.read(item.filename)
             if item.filename == "xl/workbook.xml":
                 wb_root = ET.fromstring(data)
-                if _strip_print_areas(wb_root):
+                wb_changed = _strip_print_areas(wb_root)
+                if unhide_all:
+                    for sh in wb_root.findall(f".//{{{_SS_NS}}}sheet"):
+                        if "state" in sh.attrib:
+                            sh.attrib.pop("state", None)
+                            wb_changed = True
+                if wb_changed:
                     data = ET.tostring(wb_root, encoding="utf-8", xml_declaration=True)
             elif item.filename.startswith("xl/worksheets/sheet") and item.filename.endswith(".xml"):
                 ws_root = ET.fromstring(data)
