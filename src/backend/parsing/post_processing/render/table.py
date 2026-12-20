@@ -332,7 +332,13 @@ def _append_xlsx_annotations(rendered: str, payload: dict[str, Any]) -> str:
         src_sheet = str(pv.get("source_sheet") or "")
         src_ref = str(pv.get("source_ref") or "")
         src_str = f"{src_sheet}!{src_ref}" if (src_sheet and src_ref) else (src_ref or src_sheet)
-        notes.append(f"*PivotTable:* {pv_name}" + (f" (source: `{src_str}`)" if src_str else ""))
+        src_tid = str(pv.get("source_table_id") or "")
+        pv_bits: list[str] = []
+        if src_str:
+            pv_bits.append(f"source: `{src_str}`")
+        if src_tid:
+            pv_bits.append(f"table: `{src_tid}`")
+        notes.append(f"*PivotTable:* {pv_name}" + (f" ({', '.join(pv_bits)})" if pv_bits else ""))
 
     f_notes = ann.get("formula_notes")
     if isinstance(f_notes, list) and f_notes:
@@ -388,6 +394,10 @@ def _append_xlsx_annotations(rendered: str, payload: dict[str, Any]) -> str:
         if c_desc:
             suffix = f" (+{len(ctrls) - 5} more)" if len(ctrls) > 5 else ""
             notes.append("*Controls:* " + "; ".join(c_desc) + suffix)
+
+    ref_tbls = ann.get("referenced_table_ids")
+    if isinstance(ref_tbls, list) and ref_tbls:
+        notes.append("*References tables:* " + ", ".join(f"`{t}`" for t in ref_tbls[:10]))
 
     if not notes:
         return rendered

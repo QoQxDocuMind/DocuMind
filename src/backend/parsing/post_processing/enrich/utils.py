@@ -139,7 +139,7 @@ def _format_mermaid_node(n: DiagramNode, indent: str = "    ", *, force_strike: 
         if is_struck and "~~" not in safe_p and "<del>" not in safe_p.lower():
             safe_p = f"<del>{safe_p}</del>"
         cleaned_parts.append(safe_p)
-    safe_lbl = "<br/>".join(cleaned_parts)
+    safe_lbl = "<br/>".join(cleaned_parts) or " "
     kind = (n.kind or "process").strip().lower()
     suffix = ":::cancelled" if is_struck else ""
     if kind == "decision":

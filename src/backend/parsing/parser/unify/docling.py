@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import html
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +25,34 @@ from backend.parsing.post_processing.annotate.xlsx.location import (
     union_a1_addresses,
 )
 
-def _docling_table_to_html_md(table_item: dict[str, Any]) -> tuple[str, str, bool, list[str]]:
+_XLSX_FLOAT_NOISE_RE = re.compile(r"^[+-]?\d+\.\d{10,}$")
+
+
+def _clean_xlsx_float_noise(text: str) -> str:
+    """Strip IEEE-754 binary64 float noise from raw Excel XML cell values (e.g. `142.80000000000001` -> `142.8`)."""
+    if not text or "." not in text or not _XLSX_FLOAT_NOISE_RE.match(text):
+        return text
+    frac = text.split(".", 1)[1]
+    if "00000" not in frac and "99999" not in frac:
+        return text
+    try:
+        from decimal import Decimal
+
+        val = float(text)
+        rounded = Decimal(f"{val:.12g}")
+        out = format(rounded, "f")
+        if "." in out:
+            out = out.rstrip("0").rstrip(".")
+        return out
+    except Exception:
+        return text
+
+
+def _docling_table_to_html_md(
+    table_item: dict[str, Any],
+    *,
+    is_xlsx: bool = False,
+) -> tuple[str, str, bool, list[str]]:
     """Build semantic HTML (preserving `<th>`, `rowspan`, `colspan`) & Markdown from Docling `data.table_cells`."""
     data = table_item.get("data") or {}
     cells = data.get("table_cells") or []
@@ -53,6 +81,8 @@ def _docling_table_to_html_md(table_item: dict[str, Any]) -> tuple[str, str, boo
         if refs:
             cell_refs.extend(refs)
         raw_txt = _normalize_text(cleaned_txt.strip())
+        if is_xlsx:
+            raw_txt = _clean_xlsx_float_noise(raw_txt)
         txt = html.escape(raw_txt).replace("\n", "<br/>")
         if 0 <= r0 < max_r and 0 <= c0 < max_c:
             cell_at[(r0, c0)] = c
@@ -411,7 +441,7 @@ def from_docling(
                 _walk(item)
 
             elif ref.startswith("#/tables/"):
-                html_s, md_s, merged, tbl_refs = _docling_table_to_html_md(item)
+                html_s, md_s, merged, tbl_refs = _docling_table_to_html_md(item, is_xlsx=(source_format == "xlsx"))
                 order += 1
                 blocks.append(_make_block(order, "table", heading_path, "", {
                     "caption": "",

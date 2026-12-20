@@ -280,6 +280,76 @@ def _get_image_type(enrichment: dict[str, Any]) -> str:
     return str(enrichment.get("image_type") or "picture")
 
 
+def _render_native_xlsx_chart_fallback(ch: dict[str, Any]) -> str:
+    """Render exact OOXML `xlsx_chart` series as a Markdown table when VLM enrichment is absent."""
+    title = str(ch.get("title") or "").strip()
+    ctype = str(ch.get("chart_type") or "chart").strip()
+    series = ch.get("series") or []
+    parts: list[str] = []
+    if title:
+        parts.append(f"**{title}** ({ctype} chart)")
+    if isinstance(series, list) and series:
+        cats: list[str] = []
+        for s in series:
+            if isinstance(s, dict) and s.get("categories"):
+                cats = [str(c) for c in s["categories"]]
+                break
+        max_len = max(
+            (len(s.get("values") or []) for s in series if isinstance(s, dict)),
+            default=0,
+        )
+        if max_len > 0:
+            if not cats:
+                cats = [str(i + 1) for i in range(max_len)]
+            cols = ["Category"] + [
+                str(s.get("name") or f"Series {i + 1}")
+                for i, s in enumerate(series)
+                if isinstance(s, dict)
+            ]
+            rows = [
+                "| " + " | ".join(cols) + " |",
+                "| " + " | ".join("---" for _ in cols) + " |",
+            ]
+            for r_idx in range(min(len(cats), max_len)):
+                vals = [
+                    str((s.get("values") or [])[r_idx]) if r_idx < len(s.get("values") or []) else ""
+                    for s in series
+                    if isinstance(s, dict)
+                ]
+                rows.append("| " + " | ".join([cats[r_idx], *vals]) + " |")
+            parts.append("\n".join(rows))
+    return "\n\n".join(parts)
+
+
+def _append_xlsx_figure_meta(rendered: str, payload: dict[str, Any], *, include_series_fallback: bool = False) -> str:
+    """Append deterministic XLSX figure metadata (`parent_table_id`, `xlsx_chart` source links) for `index` mode."""
+    extra: list[str] = []
+    parent_tid = str(payload.get("parent_table_id") or "").strip()
+    if parent_tid:
+        extra.append(f"*Embedded in table:* `{parent_tid}`")
+
+    ch = payload.get("xlsx_chart")
+    if isinstance(ch, dict):
+        if include_series_fallback:
+            fb = _render_native_xlsx_chart_fallback(ch)
+            if fb:
+                rendered = f"{rendered}\n\n{fb}" if rendered else fb
+        src_refs = [str(r) for r in (ch.get("source_refs") or []) if r]
+        src_tids = [str(t) for t in (ch.get("source_table_ids") or []) if t]
+        if src_refs or src_tids:
+            bits: list[str] = []
+            if src_refs:
+                bits.append(", ".join(f"`{r}`" for r in src_refs))
+            if src_tids:
+                bits.append("table: " + ", ".join(f"`{t}`" for t in src_tids))
+            extra.append("*Chart source:* " + " (".join(bits) + (")" if len(bits) == 2 else ""))
+
+    if not extra:
+        return rendered
+    note_block = "\n".join(extra)
+    return f"{rendered}\n\n{note_block}" if rendered else note_block
+
+
 def render_figure(payload: dict[str, Any], enrichment: dict[str, Any] | None, mode: RenderMode) -> str:
     """Render a Unified JSON `figure` block for `index` or `preview` mode."""
     caption = (payload.get("caption") or "").strip()
@@ -291,7 +361,8 @@ def render_figure(payload: dict[str, Any], enrichment: dict[str, Any] | None, mo
         if mode == "preview" and img_path:
             img_md = f"![{caption}]({img_path})"
             return f"{img_md}\n\n*{preview_caption}*" if preview_caption else img_md
-        return f"**{caption}**" if caption else ""
+        base = f"**{caption}**" if caption else ""
+        return _append_xlsx_figure_meta(base, payload, include_series_fallback=True) if mode == "index" else base
 
     itype = _get_image_type(enrichment)
     desc = _normalize_inline_strike((enrichment.get("description") or "").strip())
@@ -373,7 +444,8 @@ def render_figure(payload: dict[str, Any], enrichment: dict[str, Any] | None, mo
                     ext_txt = _strike_multiline_text(ext_txt)
                 parts.append(f"**Extracted Text:**\n{ext_txt}")
 
-        return "\n\n".join(p for p in parts if p)
+        rendered_idx = "\n\n".join(p for p in parts if p)
+        return _append_xlsx_figure_meta(rendered_idx, payload, include_series_fallback=False)
 
     if mode == "preview":
         if itype == "table":

@@ -29,6 +29,10 @@ from backend.parsing.post_processing.annotate.xlsx.hidden import (
     extract_xlsx_hidden_and_outline,
     hidden_info_in_range,
 )
+from backend.parsing.post_processing.annotate.xlsx.links import (
+    extract_xlsx_charts,
+    link_xlsx_blocks,
+)
 from backend.parsing.post_processing.annotate.xlsx.metadata import (
     extract_xlsx_metadata,
     metadata_in_range,
@@ -76,6 +80,7 @@ def run_xlsx_annotate(
             p_data = extract_xlsx_pivots(zin)
             row_signals = build_sheet_row_signals(zin)
             c_data = extract_xlsx_controls_and_visio(zin)
+            ch_data = extract_xlsx_charts(zin)
     except Exception as exc:
         logger.warning("XLSX annotate failed for %s: %s", src.name, exc, exc_info=True)
         if on_progress is not None:
@@ -160,9 +165,17 @@ def run_xlsx_annotate(
     if c_data["embedded_visio"]:
         wb_meta["embedded_visio"] = c_data["embedded_visio"]
 
+    link_stats = link_xlsx_blocks(doc, ch_data, wb_meta)
     doc.setdefault("document", {})["xlsx_metadata"] = wb_meta
     uj_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    total_links = (
+        link_stats["chart_links"]
+        + link_stats["pivot_links"]
+        + link_stats["formula_links"]
+        + link_stats["control_links"]
+        + link_stats["hyperlink_links"]
+    )
     stats = {
         "blocks_annotated": blocks_annotated,
         "formulas": int(f_data["summary"]["total_formulas"]),
@@ -172,15 +185,22 @@ def run_xlsx_annotate(
         "pivots": len(p_data["pivots"]),
         "controls": len(all_controls),
         "embedded_visio": len(c_data["embedded_visio"]),
+        **link_stats,
     }
     if on_progress is not None and (
-        blocks_annotated or stats["formulas"] or stats["hidden_sheets"] or stats["pivots"] or stats["controls"]
+        blocks_annotated
+        or stats["formulas"]
+        or stats["hidden_sheets"]
+        or stats["pivots"]
+        or stats["controls"]
+        or stats["charts"]
     ):
         on_progress(
             "post",
             "annotate",
             f"Annotated XLSX metadata ({blocks_annotated} block(s), "
             f"formulas={stats['formulas']}, hidden_sheets={stats['hidden_sheets']}, "
-            f"pivots={stats['pivots']}, controls={stats['controls']})",
+            f"pivots={stats['pivots']}, controls={stats['controls']}, "
+            f"charts={stats['charts']}, links={total_links})",
         )
     return stats
