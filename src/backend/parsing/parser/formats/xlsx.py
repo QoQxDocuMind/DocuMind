@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import posixpath
+import shutil
 import tempfile
 import time
 import xml.etree.ElementTree as ET
@@ -18,11 +19,12 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from backend.parsing.parser.pdf_paddle import parse_with_paddle
+from backend.parsing.parser.engines.docling import parse_with_docling
+from backend.parsing.parser.engines.paddle import parse_with_paddle
+from backend.parsing.parser.formats.base import CoreParseResult, parse_via_docling
 from backend.parsing.parser.unify.docling import from_docling
 from backend.parsing.parser.unify.paddle import from_paddle
 from backend.parsing.parser.unify.utils import SCHEMA_VERSION
-from backend.parsing.parser.xml_docling import parse_with_docling
 from backend.parsing.post_processing.annotate.xlsx.location import (
     load_xlsx_sheet_occupancy,
     parse_a1_range,
@@ -917,3 +919,74 @@ def merge_xlsx_sheets(
         "blocks": merged_blocks,
     }
     return unified, parse_ms, unify_ms, cached_clean_pdf, cached_clean_ranges
+
+
+def parse_xlsx(
+    insp: InspectionResult,
+    *,
+    do_annotate: bool = True,
+    on_progress: ProgressCallback | None = None,
+) -> CoreParseResult:
+    """Parse an inspected `.xlsx` workbook (mixed clean/dirty or all-clean Docling + direct media/chart)."""
+    if insp.sheet_order:
+        unified, parse_ms, unify_ms, cached_clean_pdf, cached_clean_ranges = merge_xlsx_sheets(
+            insp, on_progress=on_progress, do_annotate=do_annotate
+        )
+        return CoreParseResult(
+            unified=unified,
+            parse_ms=parse_ms,
+            unify_ms=unify_ms,
+            cached_clean_pdf=cached_clean_pdf,
+            cached_clean_ranges=cached_clean_ranges,
+        )
+
+    res = parse_via_docling(insp, do_annotate=do_annotate, on_progress=on_progress)
+    t0 = time.perf_counter()
+    cached_clean_pdf, cached_clean_ranges = attach_clean_xlsx_figures_to_doc(
+        res.unified, insp.source_path, insp.output_path.parent
+    )
+    res.unify_ms += _ms(t0)
+    res.cached_clean_pdf = cached_clean_pdf
+    res.cached_clean_ranges = cached_clean_ranges
+    return res
+
+
+def ensure_xlsx_preview_pdf(
+    insp: InspectionResult,
+    unified_json_path: Path,
+    preview_pdf_path: Path,
+    core_res: CoreParseResult,
+) -> None:
+    """Assemble and align `preview.pdf` for `.xlsx` (mixed dirty/clean or all-clean)."""
+    doc_dir = insp.output_path.parent
+    stem = insp.source_path.stem
+    dirty_pdf_path = doc_dir / f"{stem}_dirty.pdf"
+    clean_xlsx_path = doc_dir / f"{stem}_clean.xlsx"
+
+    if dirty_pdf_path.exists() and not clean_xlsx_path.exists():
+        shutil.copyfile(dirty_pdf_path, preview_pdf_path)
+    elif dirty_pdf_path.exists() and clean_xlsx_path.exists() and insp.sheet_order:
+        sheet_ranges, dirty_remap = build_mixed_xlsx_preview_pdf(
+            clean_xlsx_path,
+            dirty_pdf_path,
+            preview_pdf_path,
+            insp.sheet_order,
+            insp.sheet_page_ranges,
+            cached_clean_pdf=core_res.cached_clean_pdf,
+            cached_clean_ranges=core_res.cached_clean_ranges,
+        )
+        align_xlsx_preview_pages(
+            unified_json_path,
+            preview_pdf_path,
+            sheet_ranges,
+            dirty_page_remap=dirty_remap,
+        )
+    elif core_res.cached_clean_pdf is not None and core_res.cached_clean_pdf.exists() and core_res.cached_clean_ranges:
+        shutil.copyfile(core_res.cached_clean_pdf, preview_pdf_path)
+        align_xlsx_preview_pages(unified_json_path, preview_pdf_path, core_res.cached_clean_ranges)
+    else:
+        _, sheet_ranges = convert_xlsx_to_smart_pdf_with_ranges(insp.source_path, preview_pdf_path)
+        align_xlsx_preview_pages(unified_json_path, preview_pdf_path, sheet_ranges)
+
+    if core_res.cached_clean_pdf is not None:
+        core_res.cached_clean_pdf.unlink(missing_ok=True)

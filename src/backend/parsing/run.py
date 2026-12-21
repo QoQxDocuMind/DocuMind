@@ -4,38 +4,21 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from backend.parsing.parser.pdf_paddle import parse_with_paddle
-from backend.parsing.parser.unify.docling import from_docling
-from backend.parsing.parser.unify.paddle import from_paddle
-from backend.parsing.parser.unify.utils import (
-    attach_docx_block_locations,
-    attach_pptx_slide_locations,
-)
-from backend.parsing.parser.unify.xlsx_merge import (
-    align_xlsx_preview_pages,
-    attach_clean_xlsx_figures_to_doc,
-    build_mixed_xlsx_preview_pdf,
-    merge_xlsx_sheets,
-)
-from backend.parsing.parser.xml_docling import parse_with_docling
+from backend.parsing.parser.run import ensure_preview_pdf, parse_core
 from backend.parsing.post_processing.annotate.notes.run import run_notes
 from backend.parsing.post_processing.annotate.strikethrough.run import run_strikethrough
 from backend.parsing.post_processing.annotate.xlsx.run import run_xlsx_annotate
 from backend.parsing.post_processing.enrich.run import enrich
 from backend.parsing.post_processing.render.run import render
 from backend.parsing.post_processing.structure.run import normalize_structure
-from backend.parsing.pre_processing.inspect.pdf_split import convert_xlsx_to_smart_pdf_with_ranges
-from backend.parsing.pre_processing.inspect.pptx_layout import convert_pptx_with_offslide_expansion
 from backend.parsing.pre_processing.inspect.run import inspect
 from backend.parsing.pre_processing.normalize import normalize
-from backend.parsing.pre_processing.office_com import convert_with_office_com
 from backend.parsing.pre_processing.validate import validate
 
 ProgressCallback = Callable[[str, str, str], None]
@@ -116,60 +99,11 @@ def parse(
     else:
         _emit(on_progress, "pre", "inspect", f"Clean layout → routed to {insp_res.target_format.upper()}")
 
-    # 2. Core parser + Unify into Unified Schema v1.0.0
-    cached_clean_pdf: Path | None = None
-    cached_clean_ranges: list[tuple[str, int, int]] = []
-    if insp_res.sheet_order:
-        unified, parse_ms, unify_ms, cached_clean_pdf, cached_clean_ranges = merge_xlsx_sheets(
-            insp_res, on_progress=on_progress, do_annotate=do_annotate
-        )
-    elif insp_res.target_format == "pdf":
-        _emit(on_progress, "core", "parse", "Parsing PDF via PaddleOCR-VL...")
-        t0 = time.perf_counter()
-        is_native_pdf = insp_res.source_path.suffix.lower() == ".pdf"
-        pad_res = parse_with_paddle(
-            insp_res.output_path,
-            on_progress=(lambda msg: _emit(on_progress, "core", "parse", msg)) if on_progress else None,
-            use_doc_orientation_classify=is_native_pdf,
-        )
-        parse_ms = _ms(t0)
-        t0 = time.perf_counter()
-        unified = from_paddle(
-            pad_res.data,
-            source_file=insp_res.source_path.name,
-            source_format="pdf",
-            red_flags=insp_res.red_flags,
-            pdf_path=insp_res.output_path,
-            output_dir=doc_dir,
-        )
-        src_ext = insp_res.source_path.suffix.lower()
-        if src_ext == ".pptx":
-            attach_pptx_slide_locations(unified, insp_res.source_path)
-        elif src_ext == ".docx":
-            attach_docx_block_locations(unified, insp_res.source_path)
-        unify_ms = _ms(t0)
-        _emit(on_progress, "core", "unify", f"Unified {len(unified.get('blocks') or [])} blocks from PaddleOCR-VL")
-    else:
-        _emit(on_progress, "core", "parse", f"Parsing {insp_res.target_format.upper()} via Docling...")
-        t0 = time.perf_counter()
-        doc_res = parse_with_docling(insp_res.output_path, do_annotate=do_annotate)
-        parse_ms = _ms(t0)
-        t0 = time.perf_counter()
-        unified = from_docling(
-            doc_res.data,
-            source_file=insp_res.source_path.name,
-            source_format=insp_res.target_format,
-            red_flags=insp_res.red_flags,
-            output_dir=doc_dir,
-        )
-        if insp_res.target_format == "pptx":
-            attach_pptx_slide_locations(unified, insp_res.source_path)
-        elif insp_res.target_format == "xlsx":
-            cached_clean_pdf, cached_clean_ranges = attach_clean_xlsx_figures_to_doc(
-                unified, insp_res.source_path, doc_dir
-            )
-        unify_ms = _ms(t0)
-        _emit(on_progress, "core", "unify", f"Unified {len(unified.get('blocks') or [])} blocks from Docling")
+    # 2. Core parser + Unify into Unified Schema v1.0.0 (dispatched by format handler)
+    core_res = parse_core(insp_res, do_annotate=do_annotate, on_progress=on_progress)
+    unified = core_res.unified
+    parse_ms = core_res.parse_ms
+    unify_ms = core_res.unify_ms
 
     # 3. Post-parser: Structure -> Annotate (xlsx, notes, strikethrough) -> VLM enrichment -> Render both Markdown modes
     unified.setdefault("document", {})["source_sha256"] = source_sha256
@@ -263,46 +197,7 @@ def parse(
     if do_render:
         _emit(on_progress, "post", "render", "Rendering index.md and preview.md...")
         t0 = time.perf_counter()
-        preview_pdf_path = doc_dir / f"{stem}.pdf"
-        dirty_pdf_path = doc_dir / f"{stem}_dirty.pdf"
-        clean_xlsx_path = doc_dir / f"{stem}_clean.xlsx"
-        if not preview_pdf_path.exists():
-            ext = insp_res.source_path.suffix.lower()
-            if ext == ".xlsx":
-                if dirty_pdf_path.exists() and not clean_xlsx_path.exists():
-                    shutil.copyfile(dirty_pdf_path, preview_pdf_path)
-                elif dirty_pdf_path.exists() and clean_xlsx_path.exists() and insp_res.sheet_order:
-                    sheet_ranges, dirty_remap = build_mixed_xlsx_preview_pdf(
-                        clean_xlsx_path,
-                        dirty_pdf_path,
-                        preview_pdf_path,
-                        insp_res.sheet_order,
-                        insp_res.sheet_page_ranges,
-                        cached_clean_pdf=cached_clean_pdf,
-                        cached_clean_ranges=cached_clean_ranges,
-                    )
-                    align_xlsx_preview_pages(
-                        unified_json_path,
-                        preview_pdf_path,
-                        sheet_ranges,
-                        dirty_page_remap=dirty_remap,
-                    )
-                elif cached_clean_pdf is not None and cached_clean_pdf.exists() and cached_clean_ranges:
-                    shutil.copyfile(cached_clean_pdf, preview_pdf_path)
-                    align_xlsx_preview_pages(unified_json_path, preview_pdf_path, cached_clean_ranges)
-                else:
-                    _, sheet_ranges = convert_xlsx_to_smart_pdf_with_ranges(insp_res.source_path, preview_pdf_path)
-                    align_xlsx_preview_pages(unified_json_path, preview_pdf_path, sheet_ranges)
-                if cached_clean_pdf is not None:
-                    cached_clean_pdf.unlink(missing_ok=True)
-            elif ext == ".pptx":
-                convert_pptx_with_offslide_expansion(
-                    insp_res.source_path,
-                    preview_pdf_path,
-                    lambda s, d: convert_with_office_com(s, d, "pdf"),
-                )
-            elif ext == ".docx":
-                convert_with_office_com(insp_res.source_path, preview_pdf_path, "pdf")
+        ensure_preview_pdf(insp_res, unified_json_path, core_res)
         idx_out = render(unified_json_path, mode="index", show_page_markers=show_page_markers)
         prv_out = render(unified_json_path, mode="preview", show_page_markers=show_page_markers)
         render_ms = _ms(t0)
