@@ -423,11 +423,87 @@ def _match_block_by_sheet_location(
     return None, sheet_page
 
 
+def _lookup_cell_bbox_in_grids(
+    sheet_name: str,
+    cell_ref: str,
+    sheet_page_grids: tuple[Any, ...],
+    pages_by_no: dict[int, tuple[Any, Any]],
+) -> tuple[int, list[float]] | None:
+    """Resolve exact `(page_no, [x0, y0, x1, y1])` for `cell_ref` using the 2-axis hyperlink probe `SheetPageGrid`."""
+    if not sheet_page_grids or not sheet_name or not cell_ref:
+        return None
+    parsed = parse_a1_ref(cell_ref)
+    if parsed is None:
+        return None
+    col, row = parsed
+    target_key = compact_text(sheet_name)
+
+    for g in sheet_page_grids:
+        if compact_text(str(getattr(g, "sheet", ""))) != target_key:
+            continue
+        col_x = getattr(g, "col_x", None) or {}
+        row_y = getattr(g, "row_y", None) or {}
+        if not col_x or not row_y:
+            continue
+        if row not in row_y:
+            # Interpolate only if row lies within this page's probed vertical span
+            r_keys = sorted(row_y)
+            if row < r_keys[0] or row > r_keys[-1]:
+                continue
+            below = max(k for k in r_keys if k <= row)
+            above = min(k for k in r_keys if k >= row)
+            frac = (row - below) / max(1, above - below)
+            y0 = row_y[below][0] + frac * (row_y[above][0] - row_y[below][0])
+            y1 = row_y[below][1] + frac * (row_y[above][1] - row_y[below][1])
+        else:
+            y0, y1 = row_y[row]
+
+        if col not in col_x:
+            c_keys = sorted(col_x)
+            if col < c_keys[0] or col > c_keys[-1]:
+                continue
+            left = max(k for k in c_keys if k <= col)
+            right = min(k for k in c_keys if k >= col)
+            frac = (col - left) / max(1, right - left)
+            x0 = col_x[left][0] + frac * (col_x[right][0] - col_x[left][0])
+            x1 = col_x[left][1] + frac * (col_x[right][1] - col_x[left][1])
+        else:
+            x0, x1 = col_x[col]
+
+        pno = int(getattr(g, "page_no", 1))
+        pdf_w = float(getattr(g, "page_width", 0.0) or 0.0)
+        pdf_h = float(getattr(g, "page_height", 0.0) or 0.0)
+        if pdf_w <= 0 or pdf_h <= 0:
+            continue
+        pw, ph = pages_by_no.get(pno, (pdf_w, pdf_h))
+        scaled = scale_pdf_rect_to_page((float(x0), float(y0), float(x1), float(y1)), pdf_w, pdf_h, pw, ph)
+        if scaled is not None:
+            return pno, scaled
+    return None
+
+
+def _phrase_probes_from_anchor(anchor_text: str) -> list[str]:
+    """Build full-phrase PDF search probes (cell value & row/col labels) without splitting into single words."""
+    probes: list[str] = []
+    if ": " in anchor_text:
+        val_part = anchor_text.split(": ", 1)[1].strip()
+        if len(val_part) >= 3:
+            probes.append(val_part)
+    if "(" in anchor_text and ")" in anchor_text:
+        inner = anchor_text.split("(", 1)[1].split(")", 1)[0]
+        for piece in reversed(inner.split("·")):
+            pt = piece.strip()
+            if len(pt) >= 3:
+                probes.append(pt)
+    return probes
+
+
 def link_xlsx_comments(
     doc: dict[str, Any],
     xlsx_path: str | Path,
     *,
     pdf_path: str | Path | None = None,
+    sheet_page_grids: tuple[Any, ...] = (),
 ) -> list[tuple[CommentItem, int | None, int | None, list[float] | None]]:
     """Extract and strictly link XLSX comments/notes via `provenance.location` (no nearest-block guessing)."""
     items = extract_xlsx_comments(xlsx_path)
@@ -462,20 +538,27 @@ def link_xlsx_comments(
             )
             res_bbox: list[float] | None = None
 
+            # 1) Exact cell-level coordinate lookup from 2-axis hyperlink probe (dirty sheets)
+            grid_hit = _lookup_cell_bbox_in_grids(item.sheet_name, item.cell_ref, sheet_page_grids, pages_by_no)
+            if grid_hit is not None:
+                res_page, res_bbox = grid_hit
+
             if tgt_idx is not None:
                 t_prov = blocks[tgt_idx].get("provenance") or {}
                 if res_page is None and t_prov.get("page_no") is not None:
                     res_page = int(t_prov["page_no"])
-                if fitz_doc is not None and res_page is not None and item.host_text:
-                    found = find_text_rect_in_pdf(
-                        fitz_doc,
-                        item.host_text.split(" "),
-                        restrict_pages=[res_page],
-                    )
-                    if found is not None:
-                        f_pno, f_rect, pdf_w, pdf_h = found
-                        pw, ph = pages_by_no.get(f_pno, (pdf_w, pdf_h))
-                        res_bbox = scale_pdf_rect_to_page(f_rect, pdf_w, pdf_h, pw, ph)
+                if res_bbox is None and fitz_doc is not None and res_page is not None:
+                    probes = _phrase_probes_from_anchor(item.anchor_text)
+                    if probes:
+                        found = find_text_rect_in_pdf(
+                            fitz_doc,
+                            probes,
+                            restrict_pages=[res_page],
+                        )
+                        if found is not None:
+                            f_pno, f_rect, pdf_w, pdf_h = found
+                            pw, ph = pages_by_no.get(f_pno, (pdf_w, pdf_h))
+                            res_bbox = scale_pdf_rect_to_page(f_rect, pdf_w, pdf_h, pw, ph)
                 if res_bbox is None and isinstance(t_prov.get("bbox"), list):
                     res_bbox = list(t_prov["bbox"])
 

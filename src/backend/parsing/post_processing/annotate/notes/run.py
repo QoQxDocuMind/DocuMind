@@ -22,6 +22,7 @@ def run_notes(
     *,
     source_path: str | Path | None = None,
     pdf_path: str | Path | None = None,
+    sheet_page_grids: tuple[Any, ...] = (),
     on_progress: Callable[[str, str, str], None] | None = None,
 ) -> dict[str, int]:
     """Extract comments & speaker notes from `source_path` and 2-way link them into `unified_json_path`."""
@@ -44,7 +45,12 @@ def run_notes(
         elif ext == ".pptx":
             linked_comments, speaker_notes = link_pptx_notes_and_comments(doc, src, pdf_path=pdf_p)
         elif ext == ".xlsx":
-            linked_comments = link_xlsx_comments(doc, src, pdf_path=pdf_p)
+            linked_comments = link_xlsx_comments(
+                doc,
+                src,
+                pdf_path=pdf_p,
+                sheet_page_grids=sheet_page_grids,
+            )
         elif ext == ".pdf":
             linked_comments = link_pdf_comments(doc, src)
     except Exception as exc:

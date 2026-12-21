@@ -223,6 +223,7 @@ def parse(
                 unified_json_path,
                 source_path=insp_res.source_path,
                 pdf_path=notes_pdf,
+                sheet_page_grids=insp_res.sheet_page_grids,
                 on_progress=on_progress,
             )
         if _env_enabled("ENABLE_ANNOTATE_STRIKETHROUGH", "ENABLE_STRIKETHROUGH"):
