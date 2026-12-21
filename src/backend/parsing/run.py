@@ -110,11 +110,11 @@ def parse(
     _emit(on_progress, "post", "structure", "Normalizing structure (overlaps, headers, tables, footnotes)...")
     t0 = time.perf_counter()
     before_blocks = unified.get("blocks") or []
-    is_docling_only = (unified.get("document") or {}).get("parser_backend") == "xml_docling"
+    is_xml_only = (unified.get("document") or {}).get("parser_backend") in ("xml_docling", "xml_xlsx_native")
     unified["blocks"] = normalize_structure(
         before_blocks,
         pages_meta=unified.get("pages") or [],
-        merge_tables=not is_docling_only,
+        merge_tables=not is_xml_only,
     )
     structure_ms = _ms(t0)
     _emit(

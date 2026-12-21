@@ -1,8 +1,8 @@
 """XLSX 2-branch (`clean` | `dirty`) sheet merging, direct media/chart extraction, & preview PDF alignment.
 
 Extracted from `backend.parsing.run` so the top-level pipeline orchestrator stays concise.
-- `clean` sheets (including `oversized` and pure `chart`/`media` sheets): parsed via Docling, enriched
-  in `core/unify` with Direct OOXML Media & Chart `figure` blocks (0% PaddleOCR-VL).
+- `clean` sheets (including `oversized` and pure `chart`/`media` sheets): parsed via `xlsx_native` XML parser,
+  enriched in `core/unify` with Direct OOXML Media & Chart `figure` blocks (0% Docling, 0% PaddleOCR-VL).
 - `dirty` sheets (shapes, SmartArt, OLE, ink, chartsheets): parsed via LibreOffice + PaddleOCR-VL.
 """
 
@@ -19,10 +19,9 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from backend.parsing.parser.engines.docling import parse_with_docling
 from backend.parsing.parser.engines.paddle import parse_with_paddle
-from backend.parsing.parser.formats.base import CoreParseResult, parse_via_docling
-from backend.parsing.parser.unify.docling import from_docling
+from backend.parsing.parser.engines.xlsx_native import parse_xlsx_native
+from backend.parsing.parser.formats.base import CoreParseResult
 from backend.parsing.parser.unify.paddle import from_paddle
 from backend.parsing.parser.unify.utils import SCHEMA_VERSION
 from backend.parsing.post_processing.annotate.xlsx.location import (
@@ -626,6 +625,17 @@ def align_xlsx_preview_pages(
             doc["pages"] = [remapped_pages[k] for k in sorted(remapped_pages)]
             doc.setdefault("document", {})["num_pages"] = len(fitz_doc) if fitz_doc is not None else len(doc["pages"])
             changed = True
+        elif fitz_doc is not None and not doc.get("pages"):
+            doc["pages"] = [
+                {
+                    "page_no": p_idx + 1,
+                    "width": round(float(fitz_doc[p_idx].rect.width)),
+                    "height": round(float(fitz_doc[p_idx].rect.height)),
+                }
+                for p_idx in range(len(fitz_doc))
+            ]
+            doc.setdefault("document", {})["num_pages"] = len(fitz_doc)
+            changed = True
 
         dirty_preview_pages = set(dirty_page_remap.values()) if dirty_page_remap else set()
 
@@ -743,44 +753,33 @@ def merge_xlsx_sheets(
     dirty_sheet_set = {sname for sname, _, _ in insp.sheet_page_ranges}
     clean_sheet_set = {s for s in insp.sheet_order if s not in dirty_sheet_set}
 
-    if insp.target_format == "xlsx" and insp.output_path.exists():
-        _emit(on_progress, "core", "parse", "Parsing clean XLSX sheets via Docling...")
+    if insp.target_format == "xlsx" and clean_sheet_set:
+        _emit(on_progress, "core", "parse", f"Parsing {len(clean_sheet_set)} clean XLSX sheet(s) via Native XML Parser...")
         t_p = time.perf_counter()
-        doc_res = parse_with_docling(insp.output_path, do_annotate=do_annotate)
+        u_clean, _, _ = parse_xlsx_native(
+            insp.source_path,
+            sheet_names=clean_sheet_set,
+            source_file=insp.source_path.name,
+            red_flags=insp.red_flags,
+        )
         parse_ms += _ms(t_p)
         t_u = time.perf_counter()
-        u_clean = from_docling(
-            doc_res.data,
-            source_file=insp.source_path.name,
-            source_format="xlsx",
-            red_flags=insp.red_flags,
-            output_dir=doc_dir,
-        )
         for blk in u_clean.get("blocks") or []:
             hpath = blk.get("heading_path") or []
             sname = hpath[0] if hpath else (insp.sheet_order[0] if insp.sheet_order else "Sheet1")
             blocks_by_sheet.setdefault(sname, []).append(blk)
 
         # Direct OOXML extraction of embedded images & cropped Excel charts on clean/oversized sheets (0% Paddle)
-        if clean_sheet_set:
-            figs_by_sheet, cached_clean_pdf, cached_clean_ranges = extract_clean_xlsx_figures(
-                insp.source_path,
-                clean_sheet_set,
-                doc_dir,
-                clean_xlsx_path=insp.output_path,
-            )
-            for sname, figs in figs_by_sheet.items():
-                # Drop duplicate Docling figure blocks on sheets covered by Direct OOXML extractor
-                existing = [
-                    b
-                    for b in blocks_by_sheet.get(sname, [])
-                    if not (
-                        b.get("type") == "figure"
-                        and (b.get("provenance") or {}).get("source_backend") == "xml_docling"
-                    )
-                ]
-                existing.extend(figs)
-                blocks_by_sheet[sname] = _interleave_sheet_blocks_by_row(sname, existing)
+        figs_by_sheet, cached_clean_pdf, cached_clean_ranges = extract_clean_xlsx_figures(
+            insp.source_path,
+            clean_sheet_set,
+            doc_dir,
+            clean_xlsx_path=insp.output_path if insp.output_path.exists() else None,
+        )
+        for sname, figs in figs_by_sheet.items():
+            existing = list(blocks_by_sheet.get(sname, []))
+            existing.extend(figs)
+            blocks_by_sheet[sname] = _interleave_sheet_blocks_by_row(sname, existing)
         unify_ms += _ms(t_u)
 
     dirty_pages: list[dict[str, Any]] = []
@@ -901,7 +900,7 @@ def merge_xlsx_sheets(
                         payload["parent_table_id"] = mapped
     unify_ms += _ms(t_m)
 
-    backend_label = "xml_docling+pdf_paddle" if dirty_pages else "xml_docling"
+    backend_label = "xml_xlsx_native+pdf_paddle" if dirty_pages else "xml_xlsx_native"
     _emit(on_progress, "core", "unify", f"Merged {len(merged_blocks)} blocks across {len(ordered_names)} sheet(s)")
     unified = {
         "schema_version": SCHEMA_VERSION,
@@ -927,7 +926,7 @@ def parse_xlsx(
     do_annotate: bool = True,
     on_progress: ProgressCallback | None = None,
 ) -> CoreParseResult:
-    """Parse an inspected `.xlsx` workbook (mixed clean/dirty or all-clean Docling + direct media/chart)."""
+    """Parse an inspected `.xlsx` workbook (mixed clean/dirty or all-clean Native XML + direct media/chart)."""
     if insp.sheet_order:
         unified, parse_ms, unify_ms, cached_clean_pdf, cached_clean_ranges = merge_xlsx_sheets(
             insp, on_progress=on_progress, do_annotate=do_annotate
@@ -940,15 +939,33 @@ def parse_xlsx(
             cached_clean_ranges=cached_clean_ranges,
         )
 
-    res = parse_via_docling(insp, do_annotate=do_annotate, on_progress=on_progress)
+    _emit(on_progress, "core", "parse", "Parsing clean XLSX workbook via Native XML Parser...")
+    t_p = time.perf_counter()
+    unified, _, _ = parse_xlsx_native(
+        insp.source_path,
+        source_file=insp.source_path.name,
+        red_flags=insp.red_flags,
+    )
+    parse_ms = _ms(t_p)
+
     t0 = time.perf_counter()
     cached_clean_pdf, cached_clean_ranges = attach_clean_xlsx_figures_to_doc(
-        res.unified, insp.source_path, insp.output_path.parent
+        unified, insp.source_path, insp.output_path.parent
     )
-    res.unify_ms += _ms(t0)
-    res.cached_clean_pdf = cached_clean_pdf
-    res.cached_clean_ranges = cached_clean_ranges
-    return res
+    unify_ms = _ms(t0)
+    _emit(
+        on_progress,
+        "core",
+        "unify",
+        f"Unified {len(unified.get('blocks') or [])} blocks via Native XML Parser",
+    )
+    return CoreParseResult(
+        unified=unified,
+        parse_ms=parse_ms,
+        unify_ms=unify_ms,
+        cached_clean_pdf=cached_clean_pdf,
+        cached_clean_ranges=cached_clean_ranges,
+    )
 
 
 def ensure_xlsx_preview_pdf(

@@ -152,14 +152,16 @@ def _find_oversized_xlsx_sheets(
     sheets_info: list[tuple[str, str, str]],
     sheet_flags: dict[str, tuple[str, ...]],
 ) -> set[str]:
-    """Return flagged sheet names that are oversized data tables and must stay in `clean` (Docling + Direct Extractor)."""
+    """Return flagged sheet names that are wide oversized data matrices (where `fitToWidth=1` shrinks text
+    too much for OCR) and must stay in `clean` (`xlsx_native` + Direct Media/Chart Extractor).
+
+    Vertical height is handled cleanly by smart vertical PDF splitting (`1600pt`), so only genuinely wide
+    tables (`p90` populated columns per row >= `min_cols` and effective width >= `min_width`) are routed here.
+    """
     min_cols = max(1, int(os.getenv("XLSX_OVERSIZED_MIN_COLS", "18") or "18"))
     min_width = max(50, int(os.getenv("XLSX_OVERSIZED_MIN_WIDTH", "340") or "340"))
-    min_rows = max(20, int(os.getenv("XLSX_OVERSIZED_MIN_ROWS", "200") or "200"))
 
     ss_ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
-    xdr_ns = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"
-    pkg_ns = "http://schemas.openxmlformats.org/package/2006/relationships"
 
     oversized: set[str] = set()
     try:
@@ -174,7 +176,7 @@ def _find_oversized_xlsx_sheets(
                     continue
 
                 cols_used: set[int] = set()
-                rows_used: set[int] = set()
+                cols_by_row: dict[int, set[int]] = {}
                 n_cells = 0
                 for c in ws_root.iter(f"{{{ss_ns}}}c"):
                     if (
@@ -186,15 +188,20 @@ def _find_oversized_xlsx_sheets(
                     ref = parse_a1_ref(c.attrib.get("r", ""))
                     if ref is not None:
                         cols_used.add(ref[0])
-                        rows_used.add(ref[1])
+                        cols_by_row.setdefault(ref[1], set()).add(ref[0])
                         n_cells += 1
-                if not cols_used or not rows_used:
+                if not cols_used or not cols_by_row:
                     continue
 
                 # Guard against Japanese Houganshi grid forms (high merge ratio)
                 merges = ws_root.findall(f".//{{{ss_ns}}}mergeCell")
                 merge_pct = 100.0 * len(merges) / max(1, n_cells)
                 if merge_pct >= 30.0:
+                    continue
+
+                row_col_counts = sorted(len(cs) for cs in cols_by_row.values())
+                p90_cols = row_col_counts[int((len(row_col_counts) - 1) * 0.9)]
+                if p90_cols < min_cols:
                     continue
 
                 max_c = max(cols_used)
@@ -207,45 +214,7 @@ def _find_oversized_xlsx_sheets(
                         col_w[ci] = w
                 eff_w = sum(col_w.get(ci, 8.43) for ci in range(min(cols_used), max_c + 1))
 
-                # Collect 1-based drawing row coverage from DrawingML anchors
-                drw_rows: set[int] = set()
-                rels_p = spath.rsplit("/", 1)[0] + "/_rels/" + spath.rsplit("/", 1)[1] + ".rels"
-                if rels_p in names:
-                    try:
-                        rels_root = ET.fromstring(zf.read(rels_p))
-                        for rel in rels_root.findall(f"{{{pkg_ns}}}Relationship"):
-                            if not (rel.attrib.get("Type") or "").lower().endswith("/relationships/drawing"):
-                                continue
-                            tgt = (rel.attrib.get("Target") or "").lstrip("/")
-                            dp = (
-                                "xl/" + tgt[3:]
-                                if tgt.startswith("../")
-                                else (tgt if tgt.startswith("xl/") else f"xl/worksheets/{tgt}")
-                            )
-                            if dp not in names:
-                                continue
-                            droot = ET.fromstring(zf.read(dp))
-                            for anc in droot.findall(f"{{{xdr_ns}}}twoCellAnchor"):
-                                fr, to = anc.find(f"{{{xdr_ns}}}from"), anc.find(f"{{{xdr_ns}}}to")
-                                if fr is not None and to is not None:
-                                    r0 = int(fr.findtext(f"{{{xdr_ns}}}row") or "0") + 1
-                                    r1 = int(to.findtext(f"{{{xdr_ns}}}row") or "0") + 1
-                                    lo, hi = min(r0, r1), max(r0, r1)
-                                    drw_rows.update(range(lo, hi + 1))
-                            for anc in droot.findall(f"{{{xdr_ns}}}oneCellAnchor"):
-                                fr = anc.find(f"{{{xdr_ns}}}from")
-                                if fr is not None:
-                                    r0 = int(fr.findtext(f"{{{xdr_ns}}}row") or "0") + 1
-                                    drw_rows.update(range(r0, r0 + 21))
-                    except ET.ParseError:
-                        pass
-
-                row_span = max(rows_used) - min(rows_used) + 1
-                drw_pct = 100.0 * len(drw_rows) / max(1, row_span)
-
-                too_wide = len(cols_used) >= min_cols and eff_w >= min_width
-                too_tall = row_span >= min_rows and drw_pct < 50.0
-                if too_wide or too_tall:
+                if eff_w >= min_width:
                     oversized.add(sname)
     except zipfile.BadZipFile:
         return set()
