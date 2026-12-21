@@ -251,13 +251,17 @@ def insert_linked_notes(
 
     page_last_idx: dict[int, int] = {}
     page_last_heading: dict[int, list[str]] = {}
+    sheet_last_idx: dict[str, int] = {}
     for i, blk in enumerate(blocks):
+        hp = blk.get("heading_path") or []
+        if hp:
+            sheet_last_idx[str(hp[0])] = i
         pno = (blk.get("provenance") or {}).get("page_no")
         if pno is not None:
             pno_i = int(pno)
             page_last_idx[pno_i] = i
-            if blk.get("heading_path"):
-                page_last_heading[pno_i] = list(blk["heading_path"])
+            if hp:
+                page_last_heading[pno_i] = list(hp)
 
     # Map original block index -> list of new blocks to insert right after it; None -> append at end
     inserts_after: dict[int | None, list[dict[str, Any]]] = {}
@@ -297,11 +301,16 @@ def insert_linked_notes(
                 if bid not in cids:
                     cids.append(bid)
             insert_pos = tgt_idx
+        elif item.sheet_name and item.sheet_name in sheet_last_idx:
+            insert_pos = sheet_last_idx[item.sheet_name]
+            hpath = [item.sheet_name]
         elif page_no is not None and page_no in page_last_idx:
             insert_pos = page_last_idx[page_no]
             hpath = page_last_heading.get(page_no, [])
         else:
             insert_pos = None
+            if item.sheet_name:
+                hpath = [item.sheet_name]
 
         cblk = build_comment_block(
             item,

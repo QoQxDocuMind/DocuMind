@@ -207,8 +207,6 @@ def extract_xlsx_comments(xlsx_path: str | Path) -> list[CommentItem]:
                 return []
 
             for sh_el in sheets_el.findall(f"{{{_SS_NS}}}sheet"):
-                if (sh_el.attrib.get("state") or "").strip().lower() in ("hidden", "veryhidden"):
-                    continue
                 sheet_name = (sh_el.attrib.get("name") or "").strip()
                 rid = sh_el.attrib.get(f"{{{_R_NS}}}id", "")
                 _, sheet_path = wb_rels.get(rid, ("", ""))

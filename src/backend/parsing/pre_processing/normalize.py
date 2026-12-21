@@ -250,6 +250,60 @@ def convert_with_libreoffice(
         return dst
 
 
+def convert_batch_with_libreoffice(
+    input_paths: list[Path],
+    output_dir: str | Path,
+    target_format: CanonicalFormat = "pdf",
+    *,
+    filter_options: str | None = None,
+    soffice_path: str | None = None,
+    timeout: int = 240,
+) -> dict[Path, Path]:
+    """Convert multiple files in a single headless LibreOffice boot (avoids repeated soffice startup overhead)."""
+    if not input_paths:
+        return {}
+    out_root = Path(output_dir).resolve()
+    out_root.mkdir(parents=True, exist_ok=True)
+    resolved_inputs = [Path(p).resolve() for p in input_paths]
+    soffice = _find_soffice(soffice_path)
+    convert_to = f"{target_format}:{filter_options}" if filter_options else target_format
+
+    with (
+        tempfile.TemporaryDirectory(prefix="lo_profile_") as profile_dir,
+        tempfile.TemporaryDirectory(prefix="lo_out_") as tmp_out_dir,
+    ):
+        profile_uri = Path(profile_dir).as_uri()
+        cmd = [
+            soffice,
+            "--headless",
+            "--nologo",
+            "--nodefault",
+            "--nofirststartwizard",
+            f"-env:UserInstallation={profile_uri}",
+            "--convert-to",
+            convert_to,
+            "--outdir",
+            tmp_out_dir,
+            *[str(p) for p in resolved_inputs],
+        ]
+        subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        results: dict[Path, Path] = {}
+        for orig, src in zip(input_paths, resolved_inputs):
+            produced = Path(tmp_out_dir) / f"{src.stem}.{target_format}"
+            if produced.exists() and produced.stat().st_size > 0:
+                dst = out_root / f"{src.stem}.{target_format}"
+                shutil.copyfile(produced, dst)
+                produced.unlink(missing_ok=True)
+                results[orig] = dst
+        return results
+
+
 def normalize(
     input_path: str | Path,
     *,
