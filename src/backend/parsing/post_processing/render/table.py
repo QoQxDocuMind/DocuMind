@@ -319,6 +319,94 @@ def _render_table_preview(payload: dict[str, Any]) -> str:
     return "\n\n".join(parts)
 
 
+def _append_xlsx_annotations(rendered: str, payload: dict[str, Any]) -> str:
+    ann = payload.get("xlsx_annotations")
+    if not isinstance(ann, dict):
+        return rendered
+
+    notes: list[str] = []
+
+    pv = ann.get("pivot")
+    if isinstance(pv, dict):
+        pv_name = str(pv.get("name") or "PivotTable")
+        src_sheet = str(pv.get("source_sheet") or "")
+        src_ref = str(pv.get("source_ref") or "")
+        src_str = f"{src_sheet}!{src_ref}" if (src_sheet and src_ref) else (src_ref or src_sheet)
+        src_tid = str(pv.get("source_table_id") or "")
+        pv_bits: list[str] = []
+        if src_str:
+            pv_bits.append(f"source: `{src_str}`")
+        if src_tid:
+            pv_bits.append(f"table: `{src_tid}`")
+        notes.append(f"*PivotTable:* {pv_name}" + (f" ({', '.join(pv_bits)})" if pv_bits else ""))
+
+    f_notes = ann.get("formula_notes")
+    if isinstance(f_notes, list) and f_notes:
+        notes.append("*Formulas:* " + "; ".join(str(n) for n in f_notes))
+
+    formulas = ann.get("formulas")
+    if isinstance(formulas, list) and formulas:
+        stale = [
+            f"{f.get('address')} (cached={f.get('cached_value')}, recalc={f.get('computed_value')})"
+            for f in formulas
+            if isinstance(f, dict) and f.get("recalc_status") == "stale_cache"
+        ]
+        errs = [
+            f"{f.get('address')} ({f.get('error') or f.get('cached_value') or 'error'})"
+            for f in formulas
+            if isinstance(f, dict) and f.get("recalc_status") == "error"
+        ]
+        audit_parts: list[str] = []
+        if stale:
+            sample = ", ".join(stale[:5]) + (f" (+{len(stale) - 5} more)" if len(stale) > 5 else "")
+            audit_parts.append(f"{len(stale)} stale cache [{sample}]")
+        if errs:
+            sample = ", ".join(errs[:5]) + (f" (+{len(errs) - 5} more)" if len(errs) > 5 else "")
+            audit_parts.append(f"{len(errs)} error [{sample}]")
+        if audit_parts:
+            notes.append("*Formula audit:* " + "; ".join(audit_parts))
+
+    h_rows = ann.get("hidden_rows")
+    h_cols = ann.get("hidden_cols")
+    hidden_parts: list[str] = []
+    if isinstance(h_rows, list) and h_rows:
+        r_nums = [str(r.get("row")) for r in h_rows if isinstance(r, dict) and r.get("row") is not None]
+        if r_nums:
+            sample = ", ".join(r_nums[:8]) + (f" (+{len(r_nums) - 8} more)" if len(r_nums) > 8 else "")
+            hidden_parts.append(f"rows [{sample}]")
+    if isinstance(h_cols, list) and h_cols:
+        c_names = [str(c.get("col") or c.get("col_idx")) for c in h_cols if isinstance(c, dict)]
+        if c_names:
+            sample = ", ".join(c_names[:8]) + (f" (+{len(c_names) - 8} more)" if len(c_names) > 8 else "")
+            hidden_parts.append(f"cols [{sample}]")
+    if hidden_parts:
+        notes.append("*Hidden in range:* " + ", ".join(hidden_parts))
+
+    ctrls = ann.get("controls")
+    if isinstance(ctrls, list) and ctrls:
+        c_desc = [
+            f"{c.get('type') or 'control'}"
+            + (f" \"{c.get('label')}\"" if c.get("label") else "")
+            + (f" = {c.get('value')}" if c.get("value") is not None else "")
+            for c in ctrls[:5]
+            if isinstance(c, dict)
+        ]
+        if c_desc:
+            suffix = f" (+{len(ctrls) - 5} more)" if len(ctrls) > 5 else ""
+            notes.append("*Controls:* " + "; ".join(c_desc) + suffix)
+
+    ref_tbls = ann.get("referenced_table_ids")
+    if isinstance(ref_tbls, list) and ref_tbls:
+        notes.append("*References tables:* " + ", ".join(f"`{t}`" for t in ref_tbls[:10]))
+
+    if not notes:
+        return rendered
+    note_block = "\n".join(notes)
+    return f"{rendered}\n\n{note_block}" if rendered else note_block
+
+
 def render_table(payload: dict[str, Any], enrichment: dict[str, Any] | None, mode: RenderMode) -> str:
     """Render a Unified JSON `table` block for `index` or `preview` mode."""
-    return _render_table_indexing(payload, enrichment) if mode == "index" else _render_table_preview(payload)
+    if mode == "index":
+        return _append_xlsx_annotations(_render_table_indexing(payload, enrichment), payload)
+    return _render_table_preview(payload)

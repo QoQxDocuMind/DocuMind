@@ -248,6 +248,7 @@ export interface DocumentRecord {
   status: DocStatus | string;
   stage: DocStage | string;
   do_enrich?: boolean;
+  do_annotate?: boolean;
   red_flags: string[];
   logs: DocLogEntry[];
   metrics: DocMetrics | null;

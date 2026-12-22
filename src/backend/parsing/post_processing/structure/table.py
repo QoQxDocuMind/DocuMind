@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from backend.parsing.post_processing.annotate.xlsx.location import merge_sheet_locations
+
 _TR_RE = re.compile(r"<tr\b[^>]*>.*?</tr>", re.IGNORECASE | re.DOTALL)
 _CELL_RE = re.compile(r"<t[hd]\b([^>]*)>", re.IGNORECASE)
 _COLSPAN_RE = re.compile(r'colspan\s*=\s*["\']?(\d+)', re.IGNORECASE)
@@ -113,6 +115,9 @@ def merge_multipage_tables(
                     extras.append({"page_no": nxt_page, "bbox": list(nxt_bbox)})
                 for eb in nxt_prov.get("extra_bboxes") or []:
                     cur_prov.setdefault("extra_bboxes", []).append(eb)
+                merged_loc = merge_sheet_locations(cur_prov.get("location"), nxt_prov.get("location"))
+                if merged_loc is not None:
+                    cur_prov["location"] = merged_loc
 
             h1, h2 = (p1.get("html") or "").strip(), (p2.get("html") or "").strip()
             m1, m2 = (p1.get("markdown") or "").strip(), (p2.get("markdown") or "").strip()

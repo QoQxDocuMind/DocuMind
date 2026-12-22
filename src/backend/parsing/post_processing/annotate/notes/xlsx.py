@@ -19,7 +19,9 @@ from backend.parsing.post_processing.annotate.notes.schema import (
     CommentReply,
     clean_ws,
     compact_text,
+    searchable_block_text,
 )
+from backend.parsing.post_processing.annotate.xlsx.location import parse_a1_range, parse_a1_ref
 
 _SS_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 _R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -205,8 +207,6 @@ def extract_xlsx_comments(xlsx_path: str | Path) -> list[CommentItem]:
                 return []
 
             for sh_el in sheets_el.findall(f"{{{_SS_NS}}}sheet"):
-                if (sh_el.attrib.get("state") or "").strip().lower() in ("hidden", "veryhidden"):
-                    continue
                 sheet_name = (sh_el.attrib.get("name") or "").strip()
                 rid = sh_el.attrib.get(f"{{{_R_NS}}}id", "")
                 _, sheet_path = wb_rels.get(rid, ("", ""))
@@ -356,13 +356,156 @@ def extract_xlsx_comments(xlsx_path: str | Path) -> list[CommentItem]:
     return items
 
 
+def _match_block_by_sheet_location(
+    blocks: list[dict[str, Any]],
+    sheet_name: str,
+    cell_ref: str,
+    *,
+    host_text: str = "",
+) -> tuple[int | None, int | None]:
+    """Strictly match `(sheet_name, cell_ref)` to a block whose `provenance.location` contains it.
+
+    Returns `(target_block_idx, sheet_page_no)`. Never guesses a nearest block outside `cell_ref`:
+    if no block strictly contains `cell_ref`, returns `(None, sheet_page_no)` so the comment stays
+    on the right sheet/page with its own exact A1 `SheetLocation` and `target_block_id=None`.
+    """
+    parsed = parse_a1_ref(cell_ref)
+    if parsed is None or not sheet_name:
+        return None, None
+    col, row = parsed
+    target_sheet_key = compact_text(sheet_name)
+    host_cmp = compact_text(host_text.split(" ")[0]) if host_text.strip() else ""
+
+    containing: list[tuple[tuple[int, int, int], int]] = []
+    sheet_page: int | None = None
+
+    for idx, blk in enumerate(blocks):
+        btype = str(blk.get("type") or "")
+        if btype == "comment":
+            continue
+        prov = blk.get("provenance") or {}
+        hpath = blk.get("heading_path") or []
+        blk_sheet = ""
+        loc = prov.get("location")
+        if isinstance(loc, dict) and loc.get("kind") == "sheet":
+            blk_sheet = str(loc.get("sheet") or "")
+        elif hpath:
+            blk_sheet = str(hpath[0] or "")
+        if compact_text(blk_sheet) != target_sheet_key:
+            continue
+
+        if sheet_page is None and prov.get("page_no") is not None:
+            sheet_page = int(prov["page_no"])
+
+        if prov.get("source_label") == "sheet":
+            continue
+        if not isinstance(loc, dict) or loc.get("kind") != "sheet":
+            continue
+        bounds = parse_a1_range(str(loc.get("address") or ""))
+        if bounds is None:
+            continue
+
+        c0, r0, c1, r1 = bounds
+        if not (c0 <= col <= c1 and r0 <= row <= r1):
+            continue
+
+        area = (c1 - c0 + 1) * (r1 - r0 + 1)
+        # If the cell holds text present inside a containing table, prefer that table over an overlapping figure
+        text_hit = 0 if (btype == "table" and len(host_cmp) >= 2 and host_cmp in compact_text(searchable_block_text(blk))) else 1
+        type_prio = 0 if btype in ("table", "figure", "formula") else 1
+        containing.append(((text_hit, area, type_prio), idx))
+
+    if containing:
+        containing.sort(key=lambda t: t[0])
+        tgt_idx = containing[0][1]
+        t_pno = (blocks[tgt_idx].get("provenance") or {}).get("page_no")
+        return tgt_idx, (int(t_pno) if t_pno is not None else sheet_page)
+    return None, sheet_page
+
+
+def _lookup_cell_bbox_in_grids(
+    sheet_name: str,
+    cell_ref: str,
+    sheet_page_grids: tuple[Any, ...],
+    pages_by_no: dict[int, tuple[Any, Any]],
+) -> tuple[int, list[float]] | None:
+    """Resolve exact `(page_no, [x0, y0, x1, y1])` for `cell_ref` using the 2-axis hyperlink probe `SheetPageGrid`."""
+    if not sheet_page_grids or not sheet_name or not cell_ref:
+        return None
+    parsed = parse_a1_ref(cell_ref)
+    if parsed is None:
+        return None
+    col, row = parsed
+    target_key = compact_text(sheet_name)
+
+    for g in sheet_page_grids:
+        if compact_text(str(getattr(g, "sheet", ""))) != target_key:
+            continue
+        col_x = getattr(g, "col_x", None) or {}
+        row_y = getattr(g, "row_y", None) or {}
+        if not col_x or not row_y:
+            continue
+        if row not in row_y:
+            # Interpolate only if row lies within this page's probed vertical span
+            r_keys = sorted(row_y)
+            if row < r_keys[0] or row > r_keys[-1]:
+                continue
+            below = max(k for k in r_keys if k <= row)
+            above = min(k for k in r_keys if k >= row)
+            frac = (row - below) / max(1, above - below)
+            y0 = row_y[below][0] + frac * (row_y[above][0] - row_y[below][0])
+            y1 = row_y[below][1] + frac * (row_y[above][1] - row_y[below][1])
+        else:
+            y0, y1 = row_y[row]
+
+        if col not in col_x:
+            c_keys = sorted(col_x)
+            if col < c_keys[0] or col > c_keys[-1]:
+                continue
+            left = max(k for k in c_keys if k <= col)
+            right = min(k for k in c_keys if k >= col)
+            frac = (col - left) / max(1, right - left)
+            x0 = col_x[left][0] + frac * (col_x[right][0] - col_x[left][0])
+            x1 = col_x[left][1] + frac * (col_x[right][1] - col_x[left][1])
+        else:
+            x0, x1 = col_x[col]
+
+        pno = int(getattr(g, "page_no", 1))
+        pdf_w = float(getattr(g, "page_width", 0.0) or 0.0)
+        pdf_h = float(getattr(g, "page_height", 0.0) or 0.0)
+        if pdf_w <= 0 or pdf_h <= 0:
+            continue
+        pw, ph = pages_by_no.get(pno, (pdf_w, pdf_h))
+        scaled = scale_pdf_rect_to_page((float(x0), float(y0), float(x1), float(y1)), pdf_w, pdf_h, pw, ph)
+        if scaled is not None:
+            return pno, scaled
+    return None
+
+
+def _phrase_probes_from_anchor(anchor_text: str) -> list[str]:
+    """Build full-phrase PDF search probes (cell value & row/col labels) without splitting into single words."""
+    probes: list[str] = []
+    if ": " in anchor_text:
+        val_part = anchor_text.split(": ", 1)[1].strip()
+        if len(val_part) >= 3:
+            probes.append(val_part)
+    if "(" in anchor_text and ")" in anchor_text:
+        inner = anchor_text.split("(", 1)[1].split(")", 1)[0]
+        for piece in reversed(inner.split("·")):
+            pt = piece.strip()
+            if len(pt) >= 3:
+                probes.append(pt)
+    return probes
+
+
 def link_xlsx_comments(
     doc: dict[str, Any],
     xlsx_path: str | Path,
     *,
     pdf_path: str | Path | None = None,
+    sheet_page_grids: tuple[Any, ...] = (),
 ) -> list[tuple[CommentItem, int | None, int | None, list[float] | None]]:
-    """Extract and link XLSX comments/notes to the matching sheet's `table` block (handles empty cells)."""
+    """Extract and strictly link XLSX comments/notes via `provenance.location` (no nearest-block guessing)."""
     items = extract_xlsx_comments(xlsx_path)
     if not items:
         return []
@@ -373,19 +516,6 @@ def link_xlsx_comments(
         for p in (doc.get("pages") or [])
         if isinstance(p, dict) and p.get("page_no") is not None
     }
-
-    # Index table blocks by sheet name
-    tables_by_sheet: dict[str, list[int]] = {}
-    all_tables: list[int] = []
-    doc_sheet = ((doc.get("document") or {}).get("sheet_name") or "").strip()
-    for idx, blk in enumerate(blocks):
-        if blk.get("type") != "table":
-            continue
-        all_tables.append(idx)
-        hpath = blk.get("heading_path") or []
-        sname = (hpath[0] if hpath else doc_sheet or "").strip()
-        if sname:
-            tables_by_sheet.setdefault(compact_text(sname), []).append(idx)
 
     pdf_p = Path(pdf_path).resolve() if pdf_path else None
     fitz_doc = None
@@ -400,39 +530,37 @@ def link_xlsx_comments(
     results: list[tuple[CommentItem, int | None, int | None, list[float] | None]] = []
     try:
         for item in items:
-            sheet_tables = tables_by_sheet.get(compact_text(item.sheet_name), []) or all_tables
-            tgt_idx: int | None = None
-            res_page: int | None = None
+            tgt_idx, res_page = _match_block_by_sheet_location(
+                blocks,
+                item.sheet_name,
+                item.cell_ref,
+                host_text=item.host_text,
+            )
             res_bbox: list[float] | None = None
 
-            if len(sheet_tables) == 1:
-                tgt_idx = sheet_tables[0]
-            elif len(sheet_tables) > 1:
-                sheet_pages = sorted({
-                    int((blocks[i].get("provenance") or {})["page_no"])
-                    for i in sheet_tables
-                    if (blocks[i].get("provenance") or {}).get("page_no") is not None
-                })
-                if fitz_doc is not None and sheet_pages and item.host_text:
-                    found = find_text_rect_in_pdf(
-                        fitz_doc,
-                        item.host_text.split(" "),
-                        restrict_pages=sheet_pages,
-                    )
-                    if found is not None:
-                        f_pno, f_rect, pdf_w, pdf_h = found
-                        pw, ph = pages_by_no.get(f_pno, (pdf_w, pdf_h))
-                        scaled = scale_pdf_rect_to_page(f_rect, pdf_w, pdf_h, pw, ph)
-                        tgt_idx = match_block_by_bbox(blocks, f_pno, scaled, allowed_types={"table"})
-                        res_page = f_pno
-                        res_bbox = scaled
-                if tgt_idx is None:
-                    tgt_idx = sheet_tables[0]
+            # 1) Exact cell-level coordinate lookup from 2-axis hyperlink probe (dirty sheets)
+            grid_hit = _lookup_cell_bbox_in_grids(item.sheet_name, item.cell_ref, sheet_page_grids, pages_by_no)
+            if grid_hit is not None:
+                res_page, res_bbox = grid_hit
 
             if tgt_idx is not None:
                 t_prov = blocks[tgt_idx].get("provenance") or {}
                 if res_page is None and t_prov.get("page_no") is not None:
                     res_page = int(t_prov["page_no"])
+                if res_bbox is None and fitz_doc is not None and res_page is not None:
+                    probes = _phrase_probes_from_anchor(item.anchor_text)
+                    if probes:
+                        found = find_text_rect_in_pdf(
+                            fitz_doc,
+                            probes,
+                            restrict_pages=[res_page],
+                        )
+                        if found is not None:
+                            f_pno, f_rect, pdf_w, pdf_h = found
+                            pw, ph = pages_by_no.get(f_pno, (pdf_w, pdf_h))
+                            res_bbox = scale_pdf_rect_to_page(f_rect, pdf_w, pdf_h, pw, ph)
+                if res_bbox is None and isinstance(t_prov.get("bbox"), list):
+                    res_bbox = list(t_prov["bbox"])
 
             results.append((item, tgt_idx, res_page, res_bbox))
     finally:

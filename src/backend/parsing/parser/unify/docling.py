@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import html
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -15,20 +16,57 @@ from backend.parsing.parser.unify.utils import (
     _make_block,
     _normalize_text,
     _update_heading_path,
+    make_docx_location,
 )
 from backend.parsing.post_processing.render.formula import sanitize_latex
+from backend.parsing.post_processing.annotate.xlsx.location import (
+    extract_cell_markers,
+    make_sheet_location,
+    union_a1_addresses,
+)
 
-def _docling_table_to_html_md(table_item: dict[str, Any]) -> tuple[str, str, bool]:
+_XLSX_FLOAT_NOISE_RE = re.compile(r"^([+-]?\d+\.\d{10,})(%?)$")
+
+
+def _clean_xlsx_float_noise(text: str) -> str:
+    """Strip IEEE-754 binary64 float noise from raw Excel XML cell values (e.g. `142.80000000000001` -> `142.8`)."""
+    if not text or "." not in text:
+        return text
+    m = _XLSX_FLOAT_NOISE_RE.match(text)
+    if not m:
+        return text
+    num_s, suffix = m.group(1), m.group(2)
+    frac = num_s.split(".", 1)[1]
+    if "00000" not in frac and "99999" not in frac:
+        return text
+    try:
+        from decimal import Decimal
+
+        val = float(num_s)
+        rounded = Decimal(f"{val:.12g}")
+        out = format(rounded, "f")
+        if "." in out:
+            out = out.rstrip("0").rstrip(".")
+        return out + suffix
+    except Exception:
+        return text
+
+
+def _docling_table_to_html_md(
+    table_item: dict[str, Any],
+    *,
+    is_xlsx: bool = False,
+) -> tuple[str, str, bool, list[str]]:
     """Build semantic HTML (preserving `<th>`, `rowspan`, `colspan`) & Markdown from Docling `data.table_cells`."""
     data = table_item.get("data") or {}
     cells = data.get("table_cells") or []
     if not cells:
-        return "", "", False
+        return "", "", False, []
 
     max_r = max((c.get("end_row_offset_idx", 0) for c in cells), default=0)
     max_c = max((c.get("end_col_offset_idx", 0) for c in cells), default=0)
     if max_r == 0 or max_c == 0:
-        return "", "", False
+        return "", "", False, []
 
     has_merged = any(
         c.get("row_span", 1) > 1 or c.get("col_span", 1) > 1 for c in cells
@@ -36,13 +74,19 @@ def _docling_table_to_html_md(table_item: dict[str, Any]) -> tuple[str, str, boo
     grid: list[list[str]] = [["" for _ in range(max_c)] for _ in range(max_r)]
     cell_at: dict[tuple[int, int], dict[str, Any]] = {}
     covered: set[tuple[int, int]] = set()
+    cell_refs: list[str] = []
 
     for c in cells:
         r0 = c.get("start_row_offset_idx", 0)
         c0 = c.get("start_col_offset_idx", 0)
         rs = max(1, int(c.get("row_span", 1) or 1))
         cs = max(1, int(c.get("col_span", 1) or 1))
-        raw_txt = _normalize_text((c.get("text") or "").replace("\r\n", "\n").replace("\r", "\n").strip())
+        cleaned_txt, refs = extract_cell_markers((c.get("text") or "").replace("\r\n", "\n").replace("\r", "\n"))
+        if refs:
+            cell_refs.extend(refs)
+        raw_txt = _normalize_text(cleaned_txt.strip())
+        if is_xlsx:
+            raw_txt = _clean_xlsx_float_noise(raw_txt)
         txt = html.escape(raw_txt).replace("\n", "<br/>")
         if 0 <= r0 < max_r and 0 <= c0 < max_c:
             cell_at[(r0, c0)] = c
@@ -87,7 +131,7 @@ def _docling_table_to_html_md(table_item: dict[str, Any]) -> tuple[str, str, boo
     for row in md_grid[1:]:
         md_lines.append("| " + " | ".join(row) + " |")
 
-    return "".join(html_rows), "\n".join(md_lines), has_merged
+    return "".join(html_rows), "\n".join(md_lines), has_merged, cell_refs
 
 
 def _save_data_uri(uri: str, out_dir: Path, stem: str) -> str:
@@ -134,7 +178,8 @@ def from_docling(
         p0 = prov_list[0] if prov_list else {}
         bbox_obj = p0.get("bbox")
         bbox = None
-        if isinstance(bbox_obj, dict):
+        # Docling's XLSX bbox uses Excel cell indices (col/row), not PDF coordinates — omit to avoid bogus UI overlays.
+        if isinstance(bbox_obj, dict) and source_format != "xlsx":
             bbox = [bbox_obj.get("l", 0), bbox_obj.get("t", 0), bbox_obj.get("r", 0), bbox_obj.get("b", 0)]
         return {
             "page_no": p0.get("page_no"),
@@ -178,11 +223,21 @@ def from_docling(
                 out += f" {p}"
         return out
 
+    def _attach_xlsx_location(prov: dict[str, Any], refs: list[str]) -> dict[str, Any]:
+        if source_format != "xlsx" or not refs:
+            return prov
+        addr = union_a1_addresses(refs)
+        cur_sheet = heading_path[0] if heading_path else (sheet_name or "")
+        if addr and cur_sheet:
+            prov["location"] = make_sheet_location(cur_sheet, addr)
+        return prov
+
     def _extract_group_text(
         group_item: dict[str, Any],
         _seen: set[str] | None = None,
         *,
         allow_emphasis: bool = True,
+        refs_out: list[str] | None = None,
     ) -> str:
         seen = _seen if _seen is not None else set()
         parts: list[str] = []
@@ -197,13 +252,16 @@ def from_docling(
             if ref.startswith("#/groups/"):
                 if target.get("label") == "list":
                     continue
-                sub = _extract_group_text(target, seen, allow_emphasis=allow_emphasis)
+                sub = _extract_group_text(target, seen, allow_emphasis=allow_emphasis, refs_out=refs_out)
                 if sub:
                     parts.append(sub)
             elif ref.startswith("#/texts/"):
-                txt = _normalize_text((target.get("text") or target.get("orig") or "").strip())
+                cleaned_raw, refs = extract_cell_markers(target.get("text") or target.get("orig") or "")
+                if refs and refs_out is not None:
+                    refs_out.extend(refs)
+                txt = _normalize_text(cleaned_raw.strip())
                 if not txt and target.get("children"):
-                    txt = _extract_group_text(target, seen, allow_emphasis=allow_emphasis)
+                    txt = _extract_group_text(target, seen, allow_emphasis=allow_emphasis, refs_out=refs_out)
                 else:
                     txt = _format_docling_text(target, txt, allow_emphasis=allow_emphasis)
                 if txt:
@@ -255,7 +313,11 @@ def from_docling(
                 return True
         return False
 
-    def _collect_list(group_item: dict[str, Any], depth: int = 0) -> tuple[list[dict[str, Any]], bool]:
+    def _collect_list(
+        group_item: dict[str, Any],
+        depth: int = 0,
+        refs_out: list[str] | None = None,
+    ) -> tuple[list[dict[str, Any]], bool]:
         items: list[dict[str, Any]] = []
         is_ordered = False
         for ch in group_item.get("children") or []:
@@ -265,22 +327,25 @@ def from_docling(
                 continue
             lbl = target.get("label", "")
             if lbl == "list":
-                sub_items, _ = _collect_list(target, depth + 1)
+                sub_items, _ = _collect_list(target, depth + 1, refs_out=refs_out)
                 items.extend(sub_items)
             elif ref.startswith("#/groups/"):
                 item_ord = _is_target_enumerated(target)
                 if depth == 0 and item_ord:
                     is_ordered = True
-                txt = _extract_group_text(target)
+                txt = _extract_group_text(target, refs_out=refs_out)
                 if txt:
                     items.append({"text": txt, "level": depth, "ordered": item_ord})
             else:
                 item_ord = _is_target_enumerated(target)
                 if depth == 0 and item_ord:
                     is_ordered = True
-                txt = _normalize_text((target.get("text") or target.get("orig") or "").strip())
+                cleaned_raw, refs = extract_cell_markers(target.get("text") or target.get("orig") or "")
+                if refs and refs_out is not None:
+                    refs_out.extend(refs)
+                txt = _normalize_text(cleaned_raw.strip())
                 if not txt and target.get("children"):
-                    txt = _extract_group_text(target)
+                    txt = _extract_group_text(target, refs_out=refs_out)
                 else:
                     txt = _format_docling_text(target, txt)
                 if txt:
@@ -289,7 +354,7 @@ def from_docling(
                     sub_ref = sub_ch.get("$ref", "")
                     sub_target = ref_map.get(sub_ref)
                     if sub_target and sub_target.get("label") == "list":
-                        sub_items, _ = _collect_list(sub_target, depth + 1)
+                        sub_items, _ = _collect_list(sub_target, depth + 1, refs_out=refs_out)
                         items.extend(sub_items)
         return items, is_ordered
 
@@ -336,17 +401,31 @@ def from_docling(
 
             if ref.startswith("#/groups/"):
                 if lbl == "list":
-                    list_items, is_ordered = _collect_list(item, depth=0)
+                    list_refs: list[str] = []
+                    list_items, is_ordered = _collect_list(item, depth=0, refs_out=list_refs)
                     if list_items:
                         order += 1
                         blocks.append(
-                            _make_block(order, "list", heading_path, "", {"ordered": is_ordered, "items": list_items}, _prov(item))
+                            _make_block(
+                                order,
+                                "list",
+                                heading_path,
+                                "",
+                                {"ordered": is_ordered, "items": list_items},
+                                _attach_xlsx_location(_prov(item), list_refs),
+                            )
                         )
                 elif lbl == "inline" and _group_has_only_text(item):
                     child_lbl, child_meta = _first_group_child_label(item)
                     allow_emph = child_lbl not in _DOCLING_HEADING_LABELS and child_lbl not in ("formula", "code")
-                    txt = _extract_group_text(item, allow_emphasis=allow_emph)
-                    _emit_text_block(child_lbl or "paragraph", txt, child_meta, _first_group_prov(item))
+                    grp_refs: list[str] = []
+                    txt = _extract_group_text(item, allow_emphasis=allow_emph, refs_out=grp_refs)
+                    _emit_text_block(
+                        child_lbl or "paragraph",
+                        txt,
+                        child_meta,
+                        _attach_xlsx_location(_first_group_prov(item), grp_refs),
+                    )
                 elif lbl == "sheet":
                     sname = _normalize_text((item.get("name") or "").strip())
                     if sname:
@@ -359,14 +438,15 @@ def from_docling(
                 continue
 
             if ref.startswith("#/texts/"):
-                raw_txt = _normalize_text((item.get("text") or item.get("orig") or "").strip())
+                cleaned_raw, txt_refs = extract_cell_markers(item.get("text") or item.get("orig") or "")
+                raw_txt = _normalize_text(cleaned_raw.strip())
                 allow_emph = lbl not in _DOCLING_HEADING_LABELS and lbl not in ("formula", "code")
                 txt = _format_docling_text(item, raw_txt, allow_emphasis=allow_emph)
-                _emit_text_block(lbl, txt, item, _prov(item))
+                _emit_text_block(lbl, txt, item, _attach_xlsx_location(_prov(item), txt_refs))
                 _walk(item)
 
             elif ref.startswith("#/tables/"):
-                html_s, md_s, merged = _docling_table_to_html_md(item)
+                html_s, md_s, merged, tbl_refs = _docling_table_to_html_md(item, is_xlsx=(source_format == "xlsx"))
                 order += 1
                 blocks.append(_make_block(order, "table", heading_path, "", {
                     "caption": "",
@@ -374,7 +454,7 @@ def from_docling(
                     "markdown": md_s,
                     "has_merged_cells": merged,
                     "image_path": None,
-                }, _prov(item)))
+                }, _attach_xlsx_location(_prov(item), tbl_refs)))
 
             elif ref.startswith("#/pictures/"):
                 order += 1
@@ -389,6 +469,13 @@ def from_docling(
                 }, _prov(item)))
 
     _walk(doc.get("body") or {})
+    if source_format == "docx":
+        docx_idx = 0
+        for blk in blocks:
+            if blk.get("type") in ("header", "footer"):
+                continue
+            blk.setdefault("provenance", {})["location"] = make_docx_location(docx_idx)
+            docx_idx += 1
     doc_name = source_file or doc.get("name") or "document"
     return {
         "schema_version": SCHEMA_VERSION,

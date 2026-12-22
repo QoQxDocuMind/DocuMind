@@ -133,6 +133,45 @@ def render_block(blk: dict[str, Any], mode: RenderMode = "preview") -> str:
     return rendered.strip()
 
 
+def _render_workbook_alerts(doc: dict[str, Any]) -> str:
+    """Render workbook-level XLSX alerts (hidden sheets, stale formula cache, external links, Visio) for `index` mode."""
+    xmeta = (doc.get("document") or {}).get("xlsx_metadata")
+    if not isinstance(xmeta, dict):
+        return ""
+    lines: list[str] = []
+    hidden_sheets = xmeta.get("hidden_sheets") or []
+    if isinstance(hidden_sheets, list) and hidden_sheets:
+        names = [
+            f"{s.get('name')} ({s.get('state')})" if isinstance(s, dict) else str(s)
+            for s in hidden_sheets[:10]
+        ]
+        lines.append("- **Hidden sheets:** " + ", ".join(names))
+    f_sum = xmeta.get("formula_summary")
+    if isinstance(f_sum, dict):
+        stale = int(f_sum.get("stale_cache_count") or 0)
+        errs = int(f_sum.get("error_count") or 0)
+        if stale > 0 or errs > 0:
+            bits = []
+            if stale > 0:
+                bits.append(f"{stale} stale cache")
+            if errs > 0:
+                bits.append(f"{errs} formula error(s)")
+            lines.append("- **Formula audit:** " + ", ".join(bits))
+    ext_links = xmeta.get("external_links") or []
+    if isinstance(ext_links, list) and ext_links:
+        targets = [
+            str(e.get("target") or e) if isinstance(e, dict) else str(e)
+            for e in ext_links[:5]
+        ]
+        lines.append("- **External links:** " + ", ".join(f"`{t}`" for t in targets))
+    visio = xmeta.get("embedded_visio") or []
+    if isinstance(visio, list) and visio:
+        lines.append(f"- **Embedded Visio diagrams:** {len(visio)}")
+    if not lines:
+        return ""
+    return "### Workbook Alerts\n" + "\n".join(lines)
+
+
 def render(
     source: dict[str, Any] | str | Path,
     *,
@@ -153,6 +192,10 @@ def render(
         doc = source
 
     chunks: list[str] = []
+    if mode == "index":
+        wb_alerts = _render_workbook_alerts(doc)
+        if wb_alerts:
+            chunks.append(wb_alerts)
     last_page: int | None = None
 
     for blk in doc.get("blocks") or []:

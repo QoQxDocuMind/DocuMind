@@ -107,12 +107,15 @@ def find_whitespace_cuts(
     blank_bands: list[tuple[int, int]] = []
     in_band = False
     band_start = 0
+    first_ink_y = -1
     last_ink_y = -1
     max_ink_x = 0
     for y in range(h):
         row = samples[y * w : (y + 1) * w]
         is_white = min(row) >= white_threshold
         if not is_white:
+            if first_ink_y < 0:
+                first_ink_y = y
             last_ink_y = y
             for x in range(w - 1, max_ink_x, -1):
                 if row[x] < white_threshold:
@@ -133,21 +136,22 @@ def find_whitespace_cuts(
 
     scale_x = page_w / float(w)
     scale_y = page_h / float(h)
+    top_y = max(0.0, first_ink_y * scale_y - bottom_pad_pt) if first_ink_y > 0 else 0.0
     effective_h = min(page_h, (last_ink_y + 1) * scale_y + bottom_pad_pt)
     effective_w = min(page_w, max((max_ink_x + 1) * scale_x + 36.0, 595.0))
 
-    if effective_h <= max_page_height:
-        return effective_w, [(0.0, effective_h)]
+    if effective_h - top_y <= max_page_height:
+        return effective_w, [(top_y, effective_h)]
 
     candidates: list[tuple[float, float]] = [
         (((b0 + b1) * 0.5) * scale_y, (b1 - b0) * scale_y)
         for b0, b1 in blank_bands
-        if b0 > 0 and b1 * scale_y < effective_h - 10.0
+        if b0 * scale_y > top_y + 10.0 and b1 * scale_y < effective_h - 10.0
     ]
 
     row_guides: tuple[list[tuple[float, float]], list[tuple[float, float]], list[float]] | None = None
     slices: list[tuple[float, float]] = []
-    cur_y = 0.0
+    cur_y = top_y
     while effective_h - cur_y > max_page_height:
         lo = cur_y + min_page_height
         hi = cur_y + max_page_height
@@ -178,12 +182,32 @@ def find_whitespace_cuts(
                     hi=hi,
                     ideal=ideal,
                 )
+                if safe_y is None:
+                    safe_y = _find_safe_row_cut(
+                        row_guides[0],
+                        row_guides[1],
+                        row_guides[2],
+                        lo=cur_y + min_page_height,
+                        hi=cur_y + max_unsplit_height,
+                        ideal=ideal,
+                    )
+                if safe_y is None:
+                    # Giant unbroken drawing/image (> max_unsplit_height): ignore img_spans but still avoid slicing text
+                    safe_y = _find_safe_row_cut(
+                        row_guides[0],
+                        [],
+                        row_guides[2],
+                        lo=cur_y + 0.55 * max_page_height,
+                        hi=cur_y + max_unsplit_height,
+                        ideal=ideal,
+                    )
                 if safe_y is not None:
                     next_y = safe_y
-                elif after:
+                elif after and (after[0] - cur_y) <= max_unsplit_height:
                     next_y = after[0]
                 else:
-                    break
+                    # Hard ceiling so no PDF page sent to PaddleOCR-VL can blow up GPU VRAM
+                    next_y = min(cur_y + max_unsplit_height, effective_h)
 
         if next_y <= cur_y + 1.0 or next_y >= effective_h - 1.0:
             break
@@ -195,19 +219,72 @@ def find_whitespace_cuts(
     return effective_w, (slices or [(0.0, effective_h)])
 
 
-def append_sheet_pages_with_smart_split(src_doc, page_idx: int, out_doc) -> tuple[int, int]:
-    """Append `src_doc[page_idx]` into `out_doc`, trimming blank paper and splitting cleanly."""
+def _is_blank_slice(src_page, clip) -> bool:
+    """Return True if a sliced PDF region contains no text, no images, and essentially uniform background color."""
+    import pymupdf
+
+    if src_page.get_text("words", clip=clip):
+        return False
+    for img in src_page.get_images(full=False):
+        for ir in src_page.get_image_rects(img[0]):
+            if ir.intersects(clip) and ir.width > 4.0 and ir.height > 4.0:
+                return False
+    pix = src_page.get_pixmap(matrix=pymupdf.Matrix(0.5, 0.5), clip=clip, colorspace=pymupdf.csGRAY, alpha=False)
+    samples = pix.samples
+    if not samples:
+        return True
+    return (max(samples) - min(samples)) < 12
+
+
+def append_sheet_pages_with_smart_split_info(
+    src_doc,
+    page_idx: int,
+    out_doc,
+) -> tuple[int, int, float, list[tuple[float, float]]]:
+    """Append `src_doc[page_idx]` into `out_doc` and return `(start_page, end_page, content_w, slices)`."""
     import pymupdf
 
     src_page = src_doc[page_idx]
     content_w, slices = find_whitespace_cuts(src_page)
+    if len(slices) > 1:
+        non_blank = [
+            (y0, y1)
+            for y0, y1 in slices
+            if not _is_blank_slice(src_page, pymupdf.Rect(0.0, y0, content_w, y1))
+        ]
+        if non_blank:
+            slices = non_blank
+
     start_page = len(out_doc) + 1
     for y0, y1 in slices:
         slice_h = y1 - y0
         new_page = out_doc.new_page(width=content_w, height=slice_h)
-        clip = pymupdf.Rect(0.0, y0, content_w, y1)
+        clip = pymupdf.Rect(0.0, y0, content_w, slice_h + y0)
         new_page.show_pdf_page(pymupdf.Rect(0.0, 0.0, content_w, slice_h), src_doc, page_idx, clip=clip)
-    return start_page, len(out_doc)
+    return start_page, len(out_doc), content_w, slices
+
+
+def append_sheet_pages_with_smart_split(src_doc, page_idx: int, out_doc) -> tuple[int, int]:
+    """Append `src_doc[page_idx]` into `out_doc`, trimming blank paper and splitting cleanly."""
+    start_page, end_page, _, _ = append_sheet_pages_with_smart_split_info(src_doc, page_idx, out_doc)
+    return start_page, end_page
+
+
+def _read_xlsx_sheet_names_stdlib(src: Path) -> list[str]:
+    """Read worksheet names in workbook order via stdlib `zipfile` + `ElementTree`."""
+    import zipfile
+    from xml.etree import ElementTree as ET
+
+    ss_ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    with zipfile.ZipFile(src, "r") as zf:
+        if "xl/workbook.xml" not in zf.namelist():
+            return []
+        wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+        return [
+            sh.attrib["name"]
+            for sh in wb_root.findall(f".//{{{ss_ns}}}sheet")
+            if sh.attrib.get("name")
+        ]
 
 
 def convert_xlsx_to_smart_pdf_with_ranges(
@@ -218,14 +295,9 @@ def convert_xlsx_to_smart_pdf_with_ranges(
     timeout: int = 120,
 ) -> tuple[Path, list[tuple[str, int, int]]]:
     """Export all sheets of an XLSX workbook into a smart-split PDF and return `(dst, [(sheet_name, p0, p1), ...])`."""
-    import openpyxl
     import pymupdf
 
-    wb = openpyxl.load_workbook(src, read_only=True, data_only=True)
-    try:
-        sheet_names = [ws.title for ws in wb.worksheets if ws.sheet_state == "visible"]
-    finally:
-        wb.close()
+    sheet_names = _read_xlsx_sheet_names_stdlib(src)
 
     dst.parent.mkdir(parents=True, exist_ok=True)
     sheet_ranges: list[tuple[str, int, int]] = []

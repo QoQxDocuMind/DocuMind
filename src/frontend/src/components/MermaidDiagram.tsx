@@ -5,6 +5,7 @@ mermaid.initialize({
   startOnLoad: false,
   theme: "neutral",
   securityLevel: "strict",
+  suppressErrorRendering: true,
   flowchart: { curve: "basis" },
 });
 
@@ -20,12 +21,18 @@ export function MermaidDiagram({ code }: MermaidDiagramProps) {
   useEffect(() => {
     let cancelled = false;
     setError(null);
+    const renderId = `mmd_${uid}`;
+    const sanitizedCode = code
+      .replace(/\[""\]/g, '[" "]')
+      .replace(/\{""\}/g, '{" "}')
+      .replace(/\(\[""\]\)/g, '([" "])');
     mermaid
-      .render(`mmd_${uid}`, code)
+      .render(renderId, sanitizedCode)
       .then(({ svg: rendered }) => {
         if (!cancelled) setSvg(rendered);
       })
       .catch((err) => {
+        document.getElementById(`d${renderId}`)?.remove();
         if (!cancelled) {
           setSvg(null);
           setError(err instanceof Error ? err.message : String(err));

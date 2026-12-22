@@ -40,10 +40,11 @@ export const api = {
   getDocument: (docId: string) =>
     requestJson<DocumentRecord>(`/api/documents/${encodeURIComponent(docId)}`),
 
-  uploadDocument: (file: File, doEnrich = true) => {
+  uploadDocument: (file: File, doEnrich = true, doAnnotate = true) => {
     const form = new FormData();
     form.append("file", file);
     form.append("do_enrich", String(doEnrich));
+    form.append("do_annotate", String(doAnnotate));
     return requestJson<DocumentRecord>("/api/documents", {
       method: "POST",
       body: form,

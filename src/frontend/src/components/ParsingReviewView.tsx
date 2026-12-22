@@ -33,15 +33,10 @@ const MemoBlockCard = memo(function MemoBlockCard({
   const isExcluded = block.include_in_markdown === false;
   const pageNo = block.provenance?.page_no;
   const btype = block.type.toLowerCase();
-  const isFootnote = btype === "footnote";
   const isCaption = btype === "caption";
   const isComment = btype === "comment";
   const isNote = btype === "note";
   const isResolvedComment = isComment && Boolean(block.payload?.resolved);
-  const footnoteMarker =
-    isFootnote && typeof block.payload?.marker === "string"
-      ? block.payload.marker
-      : "";
   return (
     <div
       id={`md-block-${block.id}`}
@@ -51,30 +46,15 @@ const MemoBlockCard = memo(function MemoBlockCard({
           ? "border-[#7b35d8] bg-[#f3ecfc]/50 ring-1 ring-[#7b35d8]"
           : isExcluded
             ? "border-dashed border-[#dcdcdc] bg-[#f7f7f8]/70 opacity-75 hover:opacity-100"
-            : isFootnote
-              ? "border-[#e2e8f0] border-l-2 border-l-[#94a3b8] bg-[#f8fafc] hover:border-[#cbd5e1] hover:bg-[#f1f5f9]/70"
-              : "border-[#e7e7e7] bg-white hover:border-[#cccccc] hover:bg-[#f7f7f8]/60"
+            : "border-[#e7e7e7] bg-white hover:border-[#cccccc] hover:bg-[#f7f7f8]/60"
       }`}
     >
       <div className="mb-1 flex items-center justify-between text-[10px] text-[#777777]">
         <span className="inline-flex items-center gap-1.5 font-semibold uppercase tracking-wide">
-          {isFootnote ? (
-            <span className="rounded bg-[#e2e8f0] px-1.5 py-0.5 text-[9px] font-semibold text-[#475569]">
-              footnote
-            </span>
-          ) : isNote ? (
-            <span>speaker note</span>
-          ) : (
-            <span>{block.type}</span>
-          )}
+          {isNote ? <span>speaker note</span> : <span>{block.type}</span>}
           {isResolvedComment && (
             <span className="rounded bg-[#f1f5f9] px-1 py-0.2 text-[9px] font-medium normal-case text-[#555555]">
               resolved
-            </span>
-          )}
-          {footnoteMarker && (
-            <span className="rounded bg-white px-1 py-0.5 font-mono text-[9px] font-medium normal-case text-[#475569] ring-1 ring-[#cbd5e1]">
-              {footnoteMarker}
             </span>
           )}
           {pageNo ? <span>· p.{pageNo}</span> : null}
@@ -86,7 +66,7 @@ const MemoBlockCard = memo(function MemoBlockCard({
         </span>
         <span className="font-mono text-[10px]">{block.id}</span>
       </div>
-      <div className={isFootnote ? "text-[11px] text-[#52525b]" : isCaption ? "italic text-[#52525b]" : ""}>
+      <div className={isCaption ? "italic text-[#52525b]" : ""}>
         <MarkdownRenderer content={mdText} />
       </div>
     </div>

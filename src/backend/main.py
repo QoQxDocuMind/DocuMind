@@ -21,7 +21,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from backend.parsing.parser.xml_docling import warmup_docling
+from backend.parsing.parser.engines.docling import warmup_docling
 from backend.parsing.post_processing.render.run import render_block
 from backend.parsing.pre_processing.normalize import convert_with_libreoffice
 from backend.parsing.run import parse
@@ -235,9 +235,16 @@ def _decorate_record(rec: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_HTML_IMG_TAG_RE = re.compile(
+    r"""<img\b[^>]*\bsrc=["']([^"']+)["'][^>]*>""",
+    re.IGNORECASE,
+)
+
+
 def _rewrite_preview_images(md: str, doc_id: str, base_url: str = "") -> str:
     # Always emit root-relative `/files/...` URLs so Vite proxy works both locally and inside Docker (`backend:8000`).
     prefix = f"/files/{quote(doc_id)}/"
+    doc_dir = OUTPUTS_DIR / doc_id
 
     def _repl(match: re.Match[str]) -> str:
         alt, raw_path, title = match.group(1), match.group(2), match.group(3)
@@ -247,17 +254,36 @@ def _rewrite_preview_images(md: str, doc_id: str, base_url: str = "") -> str:
         url = prefix + quote(norm, safe="/")
         return f"![{alt}]({url} {title})" if title else f"![{alt}]({url})"
 
-    return _MD_IMG_RE.sub(_repl, md)
+    def _repl_html(match: re.Match[str]) -> str:
+        raw_path = match.group(1).strip()
+        if raw_path.startswith(("http://", "https://", "data:", "/")):
+            return match.group(0)
+        norm = raw_path.replace("\\", "/").lstrip("./")
+        if not (doc_dir / norm).is_file():
+            return "[Image]"
+        url = prefix + quote(norm, safe="/")
+        return f'<img src="{url}" alt="Image" />'
+
+    out = _MD_IMG_RE.sub(_repl, md)
+    if "<img" in out.lower():
+        out = _HTML_IMG_TAG_RE.sub(_repl_html, out)
+    return out
 
 
-def _run_parse_job(doc_id: str, input_path: Path, do_enrich: bool) -> None:
+def _run_parse_job(doc_id: str, input_path: Path, do_enrich: bool, do_annotate: bool = True) -> None:
     t0 = time.perf_counter()
 
     def _on_progress(stage: str, action: str, message: str) -> None:
         _append_log(doc_id, stage, action, message)
 
     try:
-        res = parse(input_path, outputs_root=OUTPUTS_DIR, do_enrich=do_enrich, on_progress=_on_progress)
+        res = parse(
+            input_path,
+            outputs_root=OUTPUTS_DIR,
+            do_enrich=do_enrich,
+            do_annotate=do_annotate,
+            on_progress=_on_progress,
+        )
         elapsed = time.perf_counter() - t0
         tok_total = (res.metrics.get("tokens") or {}).get("total", 0)
         cost_usd = float(res.metrics.get("cost_usd") or 0.0)
@@ -316,6 +342,7 @@ def health() -> dict[str, str]:
 async def upload_document(
     file: UploadFile = File(...),
     do_enrich: bool = Form(True),
+    do_annotate: bool = Form(True),
 ) -> dict[str, Any]:
     if not file.filename:
         raise HTTPException(status_code=400, detail="Missing filename")
@@ -334,13 +361,14 @@ async def upload_document(
         status="processing",
         stage="pre",
         do_enrich=do_enrich,
+        do_annotate=do_annotate,
         red_flags=[],
         logs=[{"ts": now, "stage": "pre", "action": "upload", "message": f"Uploaded {file.filename}"}],
         error=None,
         created_at=now,
         finished_at=None,
     )
-    _executor.submit(_run_parse_job, doc_id, saved_path, do_enrich)
+    _executor.submit(_run_parse_job, doc_id, saved_path, do_enrich, do_annotate)
     return _decorate_record(rec)
 
 

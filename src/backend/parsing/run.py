@@ -4,28 +4,21 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from backend.parsing.parser.pdf_paddle import parse_with_paddle
-from backend.parsing.parser.unify.docling import from_docling
-from backend.parsing.parser.unify.paddle import from_paddle
-from backend.parsing.parser.unify.utils import SCHEMA_VERSION
-from backend.parsing.parser.xml_docling import parse_with_docling
+from backend.parsing.parser.run import ensure_preview_pdf, parse_core
 from backend.parsing.post_processing.annotate.notes.run import run_notes
 from backend.parsing.post_processing.annotate.strikethrough.run import run_strikethrough
+from backend.parsing.post_processing.annotate.xlsx.run import run_xlsx_annotate
 from backend.parsing.post_processing.enrich.run import enrich
 from backend.parsing.post_processing.render.run import render
 from backend.parsing.post_processing.structure.run import normalize_structure
-from backend.parsing.pre_processing.inspect.pdf_split import convert_xlsx_to_smart_pdf_with_ranges
-from backend.parsing.pre_processing.inspect.pptx_layout import convert_pptx_with_offslide_expansion
-from backend.parsing.pre_processing.inspect.run import InspectionResult, inspect
+from backend.parsing.pre_processing.inspect.run import inspect
 from backend.parsing.pre_processing.normalize import normalize
-from backend.parsing.pre_processing.office_com import convert_with_office_com
 from backend.parsing.pre_processing.validate import validate
 
 ProgressCallback = Callable[[str, str, str], None]
@@ -36,8 +29,8 @@ class ParsePipelineResult:
     source_path: Path
     output_dir: Path
     unified_json_path: Path
-    index_md_path: Path
-    preview_md_path: Path
+    index_md_path: Path | None = None
+    preview_md_path: Path | None = None
     red_flags: tuple[str, ...] = ()
     metrics: dict[str, Any] = field(default_factory=dict)
 
@@ -47,218 +40,17 @@ def _emit(cb: ProgressCallback | None, stage: str, action: str, message: str) ->
         cb(stage, action, message)
 
 
+def _env_enabled(primary: str, legacy: str | None = None) -> bool:
+    raw = os.getenv(primary)
+    if raw is None and legacy:
+        raw = os.getenv(legacy)
+    if raw is None:
+        return True
+    return raw.strip().lower() not in ("0", "false", "off")
+
+
 def _ms(start: float) -> int:
     return round((time.perf_counter() - start) * 1000)
-
-
-def _align_xlsx_preview_pages(
-    unified_json_path: Path,
-    preview_pdf_path: Path,
-    sheet_ranges: list[tuple[str, int, int]],
-) -> None:
-    """Align XLSX block & comment `provenance.page_no` to the actual multi-page smart preview PDF."""
-    if not sheet_ranges or not unified_json_path.is_file() or not preview_pdf_path.is_file():
-        return
-    range_by_sheet = {sname: (p0, p1) for sname, p0, p1 in sheet_ranges}
-    doc = json.loads(unified_json_path.read_text(encoding="utf-8"))
-    blocks = doc.get("blocks") or []
-    if not blocks:
-        return
-
-    fitz_doc = None
-    try:
-        import pymupdf
-
-        fitz_doc = pymupdf.open(str(preview_pdf_path))
-    except Exception:
-        fitz_doc = None
-
-    changed = False
-    try:
-        for blk in blocks:
-            hpath = blk.get("heading_path") or []
-            sname = hpath[0] if hpath else ""
-            if sname not in range_by_sheet:
-                continue
-            p0, p1 = range_by_sheet[sname]
-            prov = blk.setdefault("provenance", {})
-
-            if blk.get("type") == "comment" and p1 > p0 and fitz_doc is not None:
-                # Locate the exact page within [p0..p1] for comments on multi-page sheets
-                payload = blk.get("payload") or {}
-                anchor = str(payload.get("anchor_text") or "")
-                # Try searching cell value (after ': ') or row/col token inside the sheet's page range
-                queries: list[str] = []
-                if ": " in anchor:
-                    val_part = anchor.split(": ", 1)[1].strip()
-                    if len(val_part) >= 2:
-                        queries.append(val_part[:60])
-                if "(" in anchor and ")" in anchor:
-                    inner = anchor.split("(", 1)[1].split(")", 1)[0]
-                    for piece in reversed(inner.split("·")):
-                        pt = piece.strip()
-                        if len(pt) >= 2:
-                            queries.append(pt[:60])
-
-                matched_page: int | None = None
-                for q in queries:
-                    for pno in range(p0, p1 + 1):
-                        if 1 <= pno <= len(fitz_doc):
-                            try:
-                                if fitz_doc[pno - 1].search_for(q):
-                                    matched_page = pno
-                                    break
-                            except Exception:
-                                pass
-                    if matched_page is not None:
-                        break
-
-                new_pno = matched_page if matched_page is not None else p0
-                if prov.get("page_no") != new_pno:
-                    prov["page_no"] = new_pno
-                    changed = True
-            else:
-                if prov.get("page_no") != p0:
-                    prov["page_no"] = p0
-                    changed = True
-                new_end = p1 if p1 > p0 else None
-                if prov.get("page_end") != new_end:
-                    prov["page_end"] = new_end
-                    changed = True
-    finally:
-        if fitz_doc is not None:
-            fitz_doc.close()
-
-    if changed:
-        unified_json_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
-
-
-def _merge_xlsx_sheets(
-    insp: InspectionResult,
-    on_progress: ProgressCallback | None = None,
-) -> tuple[dict[str, Any], int, int]:
-    """Parse clean XLSX sheets via Docling and dirty sheet PDFs via PaddleOCR-VL, then merge in original sheet order."""
-    blocks_by_sheet: dict[str, list[dict[str, Any]]] = {}
-    doc_dir = insp.output_path.parent
-    parse_ms = 0
-    unify_ms = 0
-
-    if insp.target_format == "xlsx" and insp.output_path.exists():
-        _emit(on_progress, "core", "parse", "Parsing clean XLSX sheets via Docling...")
-        t_p = time.perf_counter()
-        doc_res = parse_with_docling(insp.output_path)
-        parse_ms += _ms(t_p)
-        t_u = time.perf_counter()
-        u_clean = from_docling(
-            doc_res.data,
-            source_file=insp.source_path.name,
-            source_format="xlsx",
-            red_flags=insp.red_flags,
-            output_dir=doc_dir,
-        )
-        for blk in u_clean.get("blocks") or []:
-            hpath = blk.get("heading_path") or []
-            sname = hpath[0] if hpath else (insp.sheet_order[0] if insp.sheet_order else "Sheet1")
-            blocks_by_sheet.setdefault(sname, []).append(blk)
-        unify_ms += _ms(t_u)
-
-    dirty_pages: list[dict[str, Any]] = []
-    dirty_pdf: Path | None = None
-    if insp.sheet_page_ranges:
-        dirty_pdf = insp.extra_outputs[0] if insp.target_format == "xlsx" and insp.extra_outputs else insp.output_path
-
-    if dirty_pdf is not None and dirty_pdf.exists():
-        n_sheets = len(insp.sheet_page_ranges)
-        _emit(on_progress, "core", "parse", f"Parsing {n_sheets} dirty sheet(s) ({dirty_pdf.name}) via PaddleOCR-VL...")
-        t_p = time.perf_counter()
-        pad_res = parse_with_paddle(
-            dirty_pdf,
-            on_progress=(lambda msg: _emit(on_progress, "core", "parse", msg)) if on_progress else None,
-            use_doc_orientation_classify=False,
-        )
-        parse_ms += _ms(t_p)
-        t_u = time.perf_counter()
-        u_dirty = from_paddle(
-            pad_res.data,
-            source_file=dirty_pdf.name,
-            source_format="pdf",
-            red_flags=insp.red_flags,
-            pdf_path=dirty_pdf,
-            output_dir=doc_dir,
-            synthetic_pages=True,
-        )
-        dirty_pages = list(u_dirty.get("pages") or [])
-        page_to_sheet: dict[int, str] = {}
-        for sname, p0, p1 in insp.sheet_page_ranges:
-            for pno in range(p0, p1 + 1):
-                page_to_sheet[pno] = sname
-
-        for blk in u_dirty.get("blocks") or []:
-            pno = int((blk.get("provenance") or {}).get("page_no") or 1)
-            sname = page_to_sheet.get(pno) or insp.sheet_page_ranges[0][0]
-            hpath = list(blk.get("heading_path") or [])
-            if not hpath or hpath[0] != sname:
-                blk["heading_path"] = [sname, *hpath]
-            blocks_by_sheet.setdefault(sname, []).append(blk)
-
-        for sname, p0, _ in insp.sheet_page_ranges:
-            sheet_blocks = blocks_by_sheet.setdefault(sname, [])
-            has_sheet_heading = bool(
-                sheet_blocks and sheet_blocks[0].get("type") == "heading" and sheet_blocks[0].get("text") == sname
-            )
-            if not has_sheet_heading:
-                sheet_blocks.insert(
-                    0,
-                    {
-                        "id": "b_0000",
-                        "order": 0,
-                        "type": "heading",
-                        "heading_path": [sname],
-                        "text": sname,
-                        "payload": {"level": 1},
-                        "enrichment": None,
-                        "provenance": {
-                            "page_no": p0,
-                            "page_end": None,
-                            "bbox": None,
-                            "source_backend": "pdf_paddle",
-                            "source_label": "sheet",
-                            "source_id": sname,
-                        },
-                        "include_in_markdown": True,
-                    },
-                )
-        unify_ms += _ms(t_u)
-
-    t_m = time.perf_counter()
-    merged_blocks: list[dict[str, Any]] = []
-    order = 0
-    ordered_names = list(insp.sheet_order) + [s for s in blocks_by_sheet if s not in insp.sheet_order]
-    for sname in ordered_names:
-        for blk in blocks_by_sheet.get(sname, []):
-            order += 1
-            blk["id"] = f"b_{order:04d}"
-            blk["order"] = order
-            merged_blocks.append(blk)
-    unify_ms += _ms(t_m)
-
-    _emit(on_progress, "core", "unify", f"Merged {len(merged_blocks)} blocks across {len(ordered_names)} sheet(s)")
-    unified = {
-        "schema_version": SCHEMA_VERSION,
-        "document": {
-            "doc_id": insp.source_path.stem,
-            "source_file": insp.source_path.name,
-            "source_format": "xlsx",
-            "parser_backend": "xml_docling+pdf_paddle",
-            "sheet_name": None,
-            "num_pages": len(dirty_pages) if dirty_pages else None,
-            "languages": [],
-            "red_flags": list(insp.red_flags),
-        },
-        "pages": dirty_pages,
-        "blocks": merged_blocks,
-    }
-    return unified, parse_ms, unify_ms
 
 
 def parse(
@@ -266,6 +58,8 @@ def parse(
     *,
     outputs_root: str | Path = "outputs",
     do_enrich: bool = True,
+    do_annotate: bool = True,
+    do_render: bool = True,
     show_page_markers: bool = True,
     on_progress: ProgressCallback | None = None,
 ) -> ParsePipelineResult:
@@ -276,7 +70,7 @@ def parse(
     # 1. Pre-parser: validate input -> normalize format -> inspect red flags into outputs/<stem>/
     _emit(on_progress, "pre", "validate", f"Validating {src_name}...")
     t0 = time.perf_counter()
-    validate(input_path)
+    source_sha256 = validate(input_path)
     val_ms = _ms(t0)
 
     _emit(on_progress, "pre", "normalize", f"Normalizing {src_name}...")
@@ -305,55 +99,22 @@ def parse(
     else:
         _emit(on_progress, "pre", "inspect", f"Clean layout → routed to {insp_res.target_format.upper()}")
 
-    # 2. Core parser + Unify into Unified Schema v1.0.0
-    if insp_res.sheet_order:
-        unified, parse_ms, unify_ms = _merge_xlsx_sheets(insp_res, on_progress=on_progress)
-    elif insp_res.target_format == "pdf":
-        _emit(on_progress, "core", "parse", "Parsing PDF via PaddleOCR-VL...")
-        t0 = time.perf_counter()
-        is_native_pdf = insp_res.source_path.suffix.lower() == ".pdf"
-        pad_res = parse_with_paddle(
-            insp_res.output_path,
-            on_progress=(lambda msg: _emit(on_progress, "core", "parse", msg)) if on_progress else None,
-            use_doc_orientation_classify=is_native_pdf,
-        )
-        parse_ms = _ms(t0)
-        t0 = time.perf_counter()
-        unified = from_paddle(
-            pad_res.data,
-            source_file=insp_res.source_path.name,
-            source_format="pdf",
-            red_flags=insp_res.red_flags,
-            pdf_path=insp_res.output_path,
-            output_dir=doc_dir,
-        )
-        unify_ms = _ms(t0)
-        _emit(on_progress, "core", "unify", f"Unified {len(unified.get('blocks') or [])} blocks from PaddleOCR-VL")
-    else:
-        _emit(on_progress, "core", "parse", f"Parsing {insp_res.target_format.upper()} via Docling...")
-        t0 = time.perf_counter()
-        doc_res = parse_with_docling(insp_res.output_path)
-        parse_ms = _ms(t0)
-        t0 = time.perf_counter()
-        unified = from_docling(
-            doc_res.data,
-            source_file=insp_res.source_path.name,
-            source_format=insp_res.target_format,
-            red_flags=insp_res.red_flags,
-            output_dir=doc_dir,
-        )
-        unify_ms = _ms(t0)
-        _emit(on_progress, "core", "unify", f"Unified {len(unified.get('blocks') or [])} blocks from Docling")
+    # 2. Core parser + Unify into Unified Schema v1.0.0 (dispatched by format handler)
+    core_res = parse_core(insp_res, do_annotate=do_annotate, on_progress=on_progress)
+    unified = core_res.unified
+    parse_ms = core_res.parse_ms
+    unify_ms = core_res.unify_ms
 
-    # 3. Post-parser: Structure -> Annotate (strikethrough) -> VLM enrichment -> Render both Markdown modes
+    # 3. Post-parser: Structure -> Annotate (xlsx, notes, strikethrough) -> VLM enrichment -> Render both Markdown modes
+    unified.setdefault("document", {})["source_sha256"] = source_sha256
     _emit(on_progress, "post", "structure", "Normalizing structure (overlaps, headers, tables, footnotes)...")
     t0 = time.perf_counter()
     before_blocks = unified.get("blocks") or []
-    is_docling_only = (unified.get("document") or {}).get("parser_backend") == "xml_docling"
+    is_xml_only = (unified.get("document") or {}).get("parser_backend") in ("xml_docling", "xml_xlsx_native")
     unified["blocks"] = normalize_structure(
         before_blocks,
         pages_meta=unified.get("pages") or [],
-        merge_tables=not is_docling_only,
+        merge_tables=not is_xml_only,
     )
     structure_ms = _ms(t0)
     _emit(
@@ -376,29 +137,40 @@ def parse(
         "cost_usd": 0.0,
     }
     t0 = time.perf_counter()
-    if os.getenv("ENABLE_NOTES", "1").strip().lower() not in ("0", "false", "off"):
-        notes_pdf: Path | None = None
-        if insp_res.target_format == "pdf" and insp_res.output_path.exists():
-            notes_pdf = insp_res.output_path
-        elif (doc_dir / f"{stem}_dirty.pdf").exists():
-            notes_pdf = doc_dir / f"{stem}_dirty.pdf"
-        run_notes(
-            unified_json_path,
-            source_path=insp_res.source_path,
-            pdf_path=notes_pdf,
-            on_progress=on_progress,
-        )
-    if os.getenv("ENABLE_STRIKETHROUGH", "1").strip().lower() not in ("0", "false", "off"):
-        st_stats = run_strikethrough(unified_json_path, on_progress=on_progress, usage_out=annotate_usage)
-        found_cnt = st_stats["xml_updated"] + st_stats["direct_wrapped"] + st_stats["vision_annotated"]
-        if found_cnt:
-            _emit(
-                on_progress,
-                "post",
-                "annotate",
-                f"Annotated strikethrough in {found_cnt} block(s) "
-                f"(xml={st_stats['xml_updated']}, vec={st_stats['direct_wrapped']}, vlm={st_stats['vision_annotated']})",
+    if not do_annotate:
+        _emit(on_progress, "post", "annotate", "Skipped annotation (do_annotate=False)")
+    else:
+        if _env_enabled("ENABLE_ANNOTATE_XLSX", "ENABLE_XLSX_ANNOTATE"):
+            if insp_res.source_path.suffix.lower() == ".xlsx":
+                run_xlsx_annotate(
+                    unified_json_path,
+                    source_path=insp_res.source_path,
+                    on_progress=on_progress,
+                )
+        if _env_enabled("ENABLE_ANNOTATE_NOTES", "ENABLE_NOTES"):
+            notes_pdf: Path | None = None
+            if insp_res.target_format == "pdf" and insp_res.output_path.exists():
+                notes_pdf = insp_res.output_path
+            elif (doc_dir / f"{stem}_dirty.pdf").exists():
+                notes_pdf = doc_dir / f"{stem}_dirty.pdf"
+            run_notes(
+                unified_json_path,
+                source_path=insp_res.source_path,
+                pdf_path=notes_pdf,
+                sheet_page_grids=insp_res.sheet_page_grids,
+                on_progress=on_progress,
             )
+        if _env_enabled("ENABLE_ANNOTATE_STRIKETHROUGH", "ENABLE_STRIKETHROUGH"):
+            st_stats = run_strikethrough(unified_json_path, on_progress=on_progress, usage_out=annotate_usage)
+            found_cnt = st_stats["xml_updated"] + st_stats["direct_wrapped"] + st_stats["vision_annotated"]
+            if found_cnt:
+                _emit(
+                    on_progress,
+                    "post",
+                    "annotate",
+                    f"Annotated strikethrough in {found_cnt} block(s) "
+                    f"(xml={st_stats['xml_updated']}, vec={st_stats['direct_wrapped']}, vlm={st_stats['vision_annotated']})",
+                )
     annotate_ms = _ms(t0)
 
     enrich_usage: dict[str, Any] = {
@@ -411,38 +183,29 @@ def parse(
         "cost_usd": 0.0,
     }
     t0 = time.perf_counter()
-    if do_enrich:
+    enable_enrich_env = _env_enabled("ENABLE_ENRICH")
+    if do_enrich and enable_enrich_env:
         enrich(unified_json_path, on_progress=on_progress, usage_out=enrich_usage)
     else:
-        _emit(on_progress, "post", "enrich", "Skipped enrichment (do_enrich=False)")
+        reason = "do_enrich=False" if not do_enrich else "ENABLE_ENRICH=0"
+        _emit(on_progress, "post", "enrich", f"Skipped enrichment ({reason})")
     enrich_ms = _ms(t0)
 
-    _emit(on_progress, "post", "render", "Rendering index.md and preview.md...")
-    t0 = time.perf_counter()
-    preview_pdf_path = doc_dir / f"{stem}.pdf"
-    dirty_pdf_path = doc_dir / f"{stem}_dirty.pdf"
-    clean_xlsx_path = doc_dir / f"{stem}_clean.xlsx"
-    if not preview_pdf_path.exists():
-        ext = insp_res.source_path.suffix.lower()
-        if ext == ".xlsx":
-            if dirty_pdf_path.exists() and not clean_xlsx_path.exists():
-                shutil.copyfile(dirty_pdf_path, preview_pdf_path)
-            else:
-                _, sheet_ranges = convert_xlsx_to_smart_pdf_with_ranges(insp_res.source_path, preview_pdf_path)
-                _align_xlsx_preview_pages(unified_json_path, preview_pdf_path, sheet_ranges)
-        elif ext == ".pptx":
-            convert_pptx_with_offslide_expansion(
-                insp_res.source_path,
-                preview_pdf_path,
-                lambda s, d: convert_with_office_com(s, d, "pdf"),
-            )
-        elif ext == ".docx":
-            convert_with_office_com(insp_res.source_path, preview_pdf_path, "pdf")
-    index_md_path = render(unified_json_path, mode="index", show_page_markers=show_page_markers)
-    preview_md_path = render(unified_json_path, mode="preview", show_page_markers=show_page_markers)
-    render_ms = _ms(t0)
-    assert isinstance(index_md_path, Path) and isinstance(preview_md_path, Path)
-    _emit(on_progress, "post", "render", f"Rendered {index_md_path.name} and {preview_md_path.name}")
+    index_md_path: Path | None = None
+    preview_md_path: Path | None = None
+    render_ms = 0
+    if do_render:
+        _emit(on_progress, "post", "render", "Rendering index.md and preview.md...")
+        t0 = time.perf_counter()
+        ensure_preview_pdf(insp_res, unified_json_path, core_res)
+        idx_out = render(unified_json_path, mode="index", show_page_markers=show_page_markers)
+        prv_out = render(unified_json_path, mode="preview", show_page_markers=show_page_markers)
+        render_ms = _ms(t0)
+        assert isinstance(idx_out, Path) and isinstance(prv_out, Path)
+        index_md_path, preview_md_path = idx_out, prv_out
+        _emit(on_progress, "post", "render", f"Rendered {index_md_path.name} and {preview_md_path.name}")
+    else:
+        _emit(on_progress, "post", "render", "Skipped render (do_render=False)")
 
     total_in = annotate_usage["input_tokens"] + enrich_usage["input_tokens"]
     total_out = annotate_usage["output_tokens"] + enrich_usage["output_tokens"]

@@ -18,6 +18,7 @@ from backend.parsing.parser.unify.utils import (
     _make_block,
     _normalize_text,
     _update_heading_path,
+    make_pdf_location,
 )
 from backend.parsing.post_processing.render.formula import sanitize_latex
 
@@ -64,6 +65,8 @@ def _crop_pdf_figure(
     if page_idx < 0 or page_idx >= len(pdf_doc):
         return ""
     if page_idx not in page_cache:
+        if len(page_cache) >= 3:
+            page_cache.pop(next(iter(page_cache)))
         page_cache[page_idx] = pdf_doc[page_idx].render(scale=2.0).to_pil().convert("RGB")
     pil_img = page_cache[page_idx]
     a = angle % 360
@@ -88,6 +91,69 @@ def _crop_pdf_figure(
     fname = f"{stem}.png"
     pil_img.crop((left, top, right, bottom)).save(imgs_dir / fname)
     return f"imgs/{fname}"
+
+
+_TABLE_INLINE_IMG_RE = re.compile(
+    r"""<img\b[^>]*\bsrc=["']([^"']*img_in_image_box_(\d+)_(\d+)_(\d+)_(\d+)\.\w+)["'][^>]*>""",
+    re.IGNORECASE,
+)
+
+
+def _bbox_containment(inner: list[float] | tuple[float, ...], outer: list[float] | tuple[float, ...]) -> float:
+    area = max(0.0, float(inner[2]) - float(inner[0])) * max(0.0, float(inner[3]) - float(inner[1]))
+    if area <= 0.0:
+        return 0.0
+    ix0 = max(float(inner[0]), float(outer[0]))
+    iy0 = max(float(inner[1]), float(outer[1]))
+    ix1 = min(float(inner[2]), float(outer[2]))
+    iy1 = min(float(inner[3]), float(outer[3]))
+    inter = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+    return inter / area
+
+
+def _materialize_table_inline_images(
+    html_s: str,
+    *,
+    pdf_doc: Any,
+    page_cache: dict[int, Any],
+    page_no: int,
+    page_w: float | None,
+    page_h: float | None,
+    out_dir: Path | None,
+    stem_prefix: str,
+    angle: int = 0,
+) -> tuple[str, list[tuple[str, list[float]]]]:
+    """Crop Paddle's inline `img_in_image_box_x1_y1_x2_y2.*` table images from PDF into `out_dir/imgs/`.
+
+    Returns `(rewritten_html, [(saved_rel_path, raw_bbox), ...])`.
+    """
+    if not html_s or "img_in_image_box_" not in html_s:
+        return html_s, []
+    counter = 0
+    extracted: list[tuple[str, list[float]]] = []
+
+    def _repl(m: re.Match[str]) -> str:
+        nonlocal counter
+        counter += 1
+        bbox = [float(m.group(2)), float(m.group(3)), float(m.group(4)), float(m.group(5))]
+        if pdf_doc is not None and out_dir is not None:
+            saved = _crop_pdf_figure(
+                pdf_doc,
+                page_cache,
+                page_no,
+                bbox,
+                page_w,
+                page_h,
+                out_dir,
+                f"{stem_prefix}_img_{counter}",
+                angle=angle,
+            )
+            if saved:
+                extracted.append((saved, bbox))
+                return f'<img src="{saved}" alt="Image" />'
+        return "[Image]"
+
+    return _TABLE_INLINE_IMG_RE.sub(_repl, html_s), extracted
 
 
 _HEADING_LABELS = {"doc_title", "paragraph_title", "title", "section_title"}
@@ -151,16 +217,25 @@ def _merge_paddle_reading_order(res_list: list[dict[str, Any]]) -> list[dict[str
     return _merge_paddle_reading_order_band(res_list)
 
 
+def _block_id_sort_key(bid: Any) -> tuple[int, int, str]:
+    if isinstance(bid, int) and not isinstance(bid, bool):
+        return (0, bid, "")
+    s = str(bid or "")
+    if s.isdigit():
+        return (0, int(s), "")
+    return (1, 0, s)
+
+
 def _merge_paddle_reading_order_band(res_list: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Order PaddleOCR-VL blocks within a single horizontal band by `block_order` + 2D geometry."""
     ordered = sorted(
         (b for b in res_list if b.get("block_order") is not None),
-        key=lambda b: (b["block_order"], b.get("block_id", 0)),
+        key=lambda b: (b["block_order"], _block_id_sort_key(b.get("block_id", 0))),
     )
     unordered = sorted(
         (b for b in res_list if b.get("block_order") is None),
         key=lambda b: (
-            b.get("block_id", 0),
+            _block_id_sort_key(b.get("block_id", 0)),
             float(b["block_bbox"][1]) if isinstance(b.get("block_bbox"), (list, tuple)) and len(b["block_bbox"]) == 4 else 10**9,
         ),
     )
@@ -531,18 +606,30 @@ def from_paddle(
                     page_h=page_h,
                 )
             )
+            page_figure_bboxes: list[list[float]] = []
+            for b_cand in res_list:
+                c_lbl = (b_cand.get("block_label") or "").strip()
+                if c_lbl in _PADDLE_FIGURE_LABELS or (synthetic_pages and c_lbl in ("header_image", "footer_image")):
+                    c_ub = _unrotate_bbox(b_cand.get("block_bbox"), angle, orig_w, orig_h)
+                    if c_ub is not None:
+                        page_figure_bboxes.append(c_ub)
             for blk in res_list:
                 lbl = (blk.get("block_label") or "text").strip()
                 content = _normalize_text((blk.get("block_content") or "").strip())
                 raw_bbox = blk.get("block_bbox")
-                prov = {
+                unrot_bbox = _unrotate_bbox(raw_bbox, angle, orig_w, orig_h)
+                prov: dict[str, Any] = {
                     "page_no": page_no,
                     "page_end": None,
-                    "bbox": _unrotate_bbox(raw_bbox, angle, orig_w, orig_h),
+                    "bbox": unrot_bbox,
                     "source_backend": "pdf_paddle",
                     "source_label": lbl,
                     "source_id": str(blk.get("block_id", "")),
                 }
+                if not synthetic_pages and unrot_bbox and orig_w and orig_h:
+                    pdf_loc = make_pdf_location(page_no, unrot_bbox, orig_w, orig_h, unit="pixels")
+                    if pdf_loc is not None:
+                        prov["location"] = pdf_loc
 
                 if lbl in _PADDLE_HEADING_MAP:
                     lvl = _PADDLE_HEADING_MAP[lbl]
@@ -562,13 +649,55 @@ def from_paddle(
                     is_html = "<table" in content.lower()
                     has_merged = "colspan" in content.lower() or "rowspan" in content.lower()
                     order += 1
+                    tbl_block_id = f"b_{order:04d}"
+                    tbl_html = content if is_html else ""
+                    inline_imgs: list[tuple[str, list[float]]] = []
+                    if tbl_html and "img_in_image_box_" in tbl_html:
+                        tbl_html, inline_imgs = _materialize_table_inline_images(
+                            tbl_html,
+                            pdf_doc=pdf_doc,
+                            page_cache=page_cache,
+                            page_no=page_no,
+                            page_w=page_w,
+                            page_h=page_h,
+                            out_dir=out_dir,
+                            stem_prefix=f"{sheet_prefix}p{page_no:02d}_tbl_{order:04d}",
+                            angle=angle,
+                        )
                     blocks.append(_make_block(order, "table", heading_path, "", {
                         "caption": "",
-                        "html": content if is_html else "",
+                        "html": tbl_html,
                         "markdown": "" if is_html else content,
                         "has_merged_cells": has_merged,
                         "image_path": None,
                     }, prov))
+                    for img_idx, (saved_img, img_raw_bbox) in enumerate(inline_imgs, start=1):
+                        img_unrot_bbox = _unrotate_bbox(img_raw_bbox, angle, orig_w, orig_h)
+                        if img_unrot_bbox is not None and any(
+                            _bbox_containment(img_unrot_bbox, fb) >= 0.85 for fb in page_figure_bboxes
+                        ):
+                            continue
+                        order += 1
+                        img_prov: dict[str, Any] = {
+                            "page_no": page_no,
+                            "page_end": None,
+                            "bbox": img_unrot_bbox,
+                            "source_backend": "pdf_paddle",
+                            "source_label": "table_inline_image",
+                            "source_id": f"{prov['source_id']}_img_{img_idx}",
+                        }
+                        if not synthetic_pages and img_unrot_bbox and orig_w and orig_h:
+                            pdf_loc = make_pdf_location(page_no, img_unrot_bbox, orig_w, orig_h, unit="pixels")
+                            if pdf_loc is not None:
+                                img_prov["location"] = pdf_loc
+                        blocks.append(_make_block(order, "figure", heading_path, "", {
+                            "caption": "",
+                            "image_path": saved_img,
+                            "ocr_text": "",
+                            "parent_table_id": tbl_block_id,
+                        }, img_prov))
+                        if img_unrot_bbox is not None:
+                            page_figure_bboxes.append(img_unrot_bbox)
                 elif lbl in ("display_formula", "inline_formula"):
                     latex = sanitize_latex(content)
                     order += 1

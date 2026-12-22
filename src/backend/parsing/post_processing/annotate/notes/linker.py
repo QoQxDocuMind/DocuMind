@@ -7,6 +7,7 @@ import re
 from difflib import SequenceMatcher
 from typing import Any
 
+from backend.parsing.parser.unify.utils import make_pdf_location
 from backend.parsing.post_processing.annotate.notes.schema import (
     CommentItem,
     SpeakerNoteItem,
@@ -65,10 +66,9 @@ def match_block_by_bbox(
     *,
     allowed_types: set[str] | None = None,
 ) -> int | None:
-    """Return index of best matching block on `page_no` by max overlap, else nearest 2D distance."""
+    """Return index of best strictly overlapping block on `page_no` (no nearest-block guessing)."""
     t_area = _bbox_area(target_bbox)
     best_ov: tuple[float, int] | None = None
-    best_dist: tuple[float, int] | None = None
 
     for idx, blk in enumerate(blocks):
         btype = blk.get("type", "")
@@ -89,14 +89,8 @@ def match_block_by_bbox(
             score = inter / denom if denom > 0.0 else inter
             if best_ov is None or score > best_ov[0]:
                 best_ov = (score, idx)
-        else:
-            dist = _rect_distance(target_bbox, bb)
-            if best_dist is None or dist < best_dist[0]:
-                best_dist = (dist, idx)
 
-    if best_ov is not None:
-        return best_ov[1]
-    return best_dist[1] if best_dist is not None else None
+    return best_ov[1] if best_ov is not None else None
 
 
 def find_text_rect_in_pdf(
@@ -257,16 +251,26 @@ def insert_linked_notes(
 
     page_last_idx: dict[int, int] = {}
     page_last_heading: dict[int, list[str]] = {}
+    sheet_last_idx: dict[str, int] = {}
     for i, blk in enumerate(blocks):
+        hp = blk.get("heading_path") or []
+        if hp:
+            sheet_last_idx[str(hp[0])] = i
         pno = (blk.get("provenance") or {}).get("page_no")
         if pno is not None:
             pno_i = int(pno)
             page_last_idx[pno_i] = i
-            if blk.get("heading_path"):
-                page_last_heading[pno_i] = list(blk["heading_path"])
+            if hp:
+                page_last_heading[pno_i] = list(hp)
 
     # Map original block index -> list of new blocks to insert right after it; None -> append at end
     inserts_after: dict[int | None, list[dict[str, Any]]] = {}
+
+    page_dims: dict[int, tuple[float, float]] = {
+        int(p["page_no"]): (float(p["width"]), float(p["height"]))
+        for p in (doc.get("pages") or [])
+        if isinstance(p, dict) and p.get("page_no") is not None and p.get("width") and p.get("height")
+    }
 
     comments_added = 0
     for item, tgt_idx, page_no, bbox in linked_comments:
@@ -276,15 +280,19 @@ def insert_linked_notes(
         target_bid: str | None = None
         hpath: list[str] = []
         insert_pos: int | None = None
+        tgt_loc: dict[str, Any] | None = None
 
         if tgt_idx is not None and 0 <= tgt_idx < len(blocks):
             tgt_blk = blocks[tgt_idx]
             target_bid = tgt_blk.get("id")
             hpath = list(tgt_blk.get("heading_path") or [])
+            tgt_prov = tgt_blk.get("provenance") or {}
+            if isinstance(tgt_prov.get("location"), dict):
+                tgt_loc = dict(tgt_prov["location"])
             if page_no is None:
-                page_no = (tgt_blk.get("provenance") or {}).get("page_no")
+                page_no = tgt_prov.get("page_no")
             if bbox is None:
-                tbb = (tgt_blk.get("provenance") or {}).get("bbox")
+                tbb = tgt_prov.get("bbox")
                 if tbb:
                     bbox = list(tbb)
             if target_bid:
@@ -293,11 +301,16 @@ def insert_linked_notes(
                 if bid not in cids:
                     cids.append(bid)
             insert_pos = tgt_idx
+        elif item.sheet_name and item.sheet_name in sheet_last_idx:
+            insert_pos = sheet_last_idx[item.sheet_name]
+            hpath = [item.sheet_name]
         elif page_no is not None and page_no in page_last_idx:
             insert_pos = page_last_idx[page_no]
             hpath = page_last_heading.get(page_no, [])
         else:
             insert_pos = None
+            if item.sheet_name:
+                hpath = [item.sheet_name]
 
         cblk = build_comment_block(
             item,
@@ -307,6 +320,20 @@ def insert_linked_notes(
             bbox=bbox,
             heading_path=hpath,
         )
+        cprov = cblk.setdefault("provenance", {})
+        if "location" not in cprov:
+            if item.source_backend == "pdf_annots" and page_no is not None and bbox and int(page_no) in page_dims:
+                pw, ph = page_dims[int(page_no)]
+                ploc = make_pdf_location(int(page_no), bbox, pw, ph, unit="pixels")
+                if ploc is not None:
+                    cprov["location"] = ploc
+            elif tgt_loc is not None:
+                cprov["location"] = tgt_loc
+            elif page_no is not None and bbox and int(page_no) in page_dims:
+                pw, ph = page_dims[int(page_no)]
+                ploc = make_pdf_location(int(page_no), bbox, pw, ph, unit="pixels")
+                if ploc is not None:
+                    cprov["location"] = ploc
         inserts_after.setdefault(insert_pos, []).append(cblk)
         comments_added += 1
 

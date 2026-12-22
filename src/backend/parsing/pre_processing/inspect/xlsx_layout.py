@@ -115,7 +115,7 @@ def _drawing_occupied_spans(
     for rel in rels_root.findall(f"{{{_PKG_REL_NS}}}Relationship"):
         rtype = (rel.attrib.get("Type") or "").lower()
         target = (rel.attrib.get("Target") or "").strip()
-        if "legacydrawing" in rtype:
+        if "legacydrawing" in rtype or "vmldrawing" in rtype or target.lower().endswith(".vml"):
             return used_cols, used_rows, True
         if "drawing" not in rtype or not target:
             continue
@@ -126,7 +126,10 @@ def _drawing_occupied_spans(
             norm = "xl/worksheets/" + norm
         if norm not in zin.namelist():
             continue
-        d_root = ET.fromstring(zin.read(norm))
+        try:
+            d_root = ET.fromstring(zin.read(norm))
+        except ET.ParseError:
+            return used_cols, used_rows, True
         if d_root.find(f"{{{_XDR_NS}}}absoluteAnchor") is not None:
             return used_cols, used_rows, True
 
@@ -403,11 +406,181 @@ def _ensure_page_setup(ws_root: ET.Element) -> ET.Element:
     return page_setup
 
 
+def _strip_manual_page_breaks(ws_root: ET.Element) -> None:
+    """Remove Excel manual `<rowBreaks>`, `<colBreaks>`, and centering `<printOptions>` for top-aligned tall PDF."""
+    for tag in (f"{{{_SS_NS}}}rowBreaks", f"{{{_SS_NS}}}colBreaks"):
+        for el in list(ws_root.findall(tag)):
+            ws_root.remove(el)
+    po = ws_root.find(f"{{{_SS_NS}}}printOptions")
+    if po is not None:
+        po.attrib.pop("verticalCentered", None)
+        po.attrib.pop("horizontalCentered", None)
+
+
+def _col_idx_to_letters(col_1based: int) -> str:
+    n = max(1, col_1based)
+    chars: list[str] = []
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        chars.append(chr(ord("A") + rem))
+    return "".join(reversed(chars))
+
+
+def _drawing_bounds_ignoring_vml(zin: zipfile.ZipFile, sheet_path: str) -> tuple[int, int]:
+    """Return `(max_col, max_row)` of DrawingML anchors (charts/images/shapes) on `sheet_path`, ignoring `.vml` notes."""
+    max_c, max_r = 0, 0
+    sheet_name = Path(sheet_path).name
+    rels_path = f"xl/worksheets/_rels/{sheet_name}.rels"
+    if rels_path not in zin.namelist():
+        return max_c, max_r
+    try:
+        rels_root = ET.fromstring(zin.read(rels_path))
+    except ET.ParseError:
+        return max_c, max_r
+    names = set(zin.namelist())
+    for rel in rels_root.findall(f"{{{_PKG_REL_NS}}}Relationship"):
+        rtype = (rel.attrib.get("Type") or "").lower()
+        target = (rel.attrib.get("Target") or "").strip()
+        if not rtype.endswith("/relationships/drawing") or not target:
+            continue
+        norm = target.lstrip("/")
+        if norm.startswith("../"):
+            norm = "xl/" + norm[3:]
+        elif not norm.startswith("xl/"):
+            norm = "xl/worksheets/" + norm
+        if norm not in names:
+            continue
+        try:
+            d_root = ET.fromstring(zin.read(norm))
+        except ET.ParseError:
+            continue
+        for anc in d_root.findall(f"{{{_XDR_NS}}}twoCellAnchor"):
+            frm, to = anc.find(f"{{{_XDR_NS}}}from"), anc.find(f"{{{_XDR_NS}}}to")
+            if frm is not None and to is not None:
+                c0 = int(frm.findtext(f"{{{_XDR_NS}}}col") or "0") + 1
+                r0 = int(frm.findtext(f"{{{_XDR_NS}}}row") or "0") + 1
+                c1 = int(to.findtext(f"{{{_XDR_NS}}}col") or "0") + 1
+                r1 = int(to.findtext(f"{{{_XDR_NS}}}row") or "0") + 1
+                max_c = max(max_c, c0, c1)
+                max_r = max(max_r, r0, r1)
+        for anc in d_root.findall(f"{{{_XDR_NS}}}oneCellAnchor"):
+            frm, ext = anc.find(f"{{{_XDR_NS}}}from"), anc.find(f"{{{_XDR_NS}}}ext")
+            if frm is not None:
+                c0 = int(frm.findtext(f"{{{_XDR_NS}}}col") or "0") + 1
+                r0 = int(frm.findtext(f"{{{_XDR_NS}}}row") or "0") + 1
+                cx = int(ext.attrib.get("cx") or "0") if ext is not None else 0
+                cy = int(ext.attrib.get("cy") or "0") if ext is not None else 0
+                max_c = max(max_c, c0 + max(1, math.ceil(cx / 609600.0)) + 2)
+                max_r = max(max_r, r0 + max(1, math.ceil(cy / 190500.0)) + 2)
+    return max_c, max_r
+
+
+def _trim_trailing_empty_styled_cells(ws_root: ET.Element, zin: zipfile.ZipFile, sheet_path: str) -> None:
+    """Strip trailing empty cells/rows/cols that only carry decorative background fills (e.g. black margins)."""
+    real_max_c, real_max_r = _drawing_bounds_ignoring_vml(zin, sheet_path)
+    non_empty_coords: set[tuple[int, int]] = set()
+
+    sd = ws_root.find(f"{{{_SS_NS}}}sheetData")
+    if sd is not None:
+        for row in sd.findall(f"{{{_SS_NS}}}row"):
+            for cell in row.findall(f"{{{_SS_NS}}}c"):
+                val_el = cell.find(f"{{{_SS_NS}}}v")
+                is_el = cell.find(f"{{{_SS_NS}}}is")
+                f_el = cell.find(f"{{{_SS_NS}}}f")
+                has_val = (
+                    (val_el is not None and bool((val_el.text or "").strip()))
+                    or (is_el is not None)
+                    or (f_el is not None)
+                )
+                if not has_val:
+                    continue
+                parsed = _parse_cell_ref(cell.attrib.get("r") or "")
+                if parsed is not None:
+                    non_empty_coords.add(parsed)
+                    if parsed[0] > real_max_c:
+                        real_max_c = parsed[0]
+                    if parsed[1] > real_max_r:
+                        real_max_r = parsed[1]
+
+    if real_max_c == 0 or real_max_r == 0:
+        return
+
+    # Expand bounds for merged cells that contain at least one non-empty cell
+    mc_el = ws_root.find(f"{{{_SS_NS}}}mergeCells")
+    if mc_el is not None:
+        for mc in list(mc_el.findall(f"{{{_SS_NS}}}mergeCell")):
+            ref = (mc.attrib.get("ref") or "").strip()
+            if ":" not in ref:
+                continue
+            p0, p1 = ref.split(":", 1)
+            a, b = _parse_cell_ref(p0), _parse_cell_ref(p1)
+            if not a or not b:
+                continue
+            c0, c1 = min(a[0], b[0]), max(a[0], b[0])
+            r0, r1 = min(a[1], b[1]), max(a[1], b[1])
+            if (c0, r0) in non_empty_coords:
+                real_max_c = max(real_max_c, c1)
+                real_max_r = max(real_max_r, r1)
+
+    keep_max_c = real_max_c + 1
+    keep_max_r = real_max_r + 1
+
+    # 1) Remove trailing empty rows and trailing empty styled cells beyond (keep_max_c, keep_max_r)
+    if sd is not None:
+        for row in list(sd.findall(f"{{{_SS_NS}}}row")):
+            r_str = row.attrib.get("r")
+            r_num = int(r_str) if (r_str and r_str.isdigit()) else 0
+            if r_num > keep_max_r:
+                sd.remove(row)
+                continue
+            for cell in list(row.findall(f"{{{_SS_NS}}}c")):
+                parsed = _parse_cell_ref(cell.attrib.get("r") or "")
+                if parsed is not None and parsed[0] > keep_max_c:
+                    if (
+                        cell.find(f"{{{_SS_NS}}}v") is None
+                        and cell.find(f"{{{_SS_NS}}}is") is None
+                        and cell.find(f"{{{_SS_NS}}}f") is None
+                    ):
+                        row.remove(cell)
+
+    # 2) Strip style/fill from trailing <col> ranges beyond keep_max_c so column-level black fills don't render
+    cols_el = ws_root.find(f"{{{_SS_NS}}}cols")
+    if cols_el is not None:
+        for col in list(cols_el.findall(f"{{{_SS_NS}}}col")):
+            cmin = int(col.attrib.get("min") or "1")
+            cmax = int(col.attrib.get("max") or str(cmin))
+            if cmin > keep_max_c:
+                cols_el.remove(col)
+            elif cmax > keep_max_c:
+                col.attrib["max"] = str(keep_max_c)
+
+    # 3) Update <dimension> to match the trimmed real content envelope
+    dim_el = ws_root.find(f"{{{_SS_NS}}}dimension")
+    if dim_el is not None:
+        dim_el.attrib["ref"] = f"A1:{_col_idx_to_letters(keep_max_c)}{keep_max_r}"
+
+
+def _strip_print_areas(wb_root: ET.Element) -> bool:
+    """Remove `_xlnm.Print_Area` defined names so LibreOffice exports all cells on every sheet."""
+    dn_container = wb_root.find(f"{{{_SS_NS}}}definedNames")
+    if dn_container is None:
+        return False
+    removed = False
+    for dn in list(dn_container.findall(f"{{{_SS_NS}}}definedName")):
+        if (dn.attrib.get("name") or "").strip().lower() == "_xlnm.print_area":
+            dn_container.remove(dn)
+            removed = True
+    if removed and len(dn_container) == 0:
+        wb_root.remove(dn_container)
+    return removed
+
+
 def isolate_xlsx_sheet_preserving_drawings(src: Path, dst: Path, target_sheet: str) -> None:
     """Create a copy of `src` with all sheets except `target_sheet` hidden and A3 Landscape fitToWidth=1 set."""
     _register_ss_namespaces()
     with zipfile.ZipFile(src, "r") as zin:
         wb_root = ET.fromstring(zin.read("xl/workbook.xml"))
+        _strip_print_areas(wb_root)
         target_rid: str | None = None
         target_idx = 0
         for idx, sh in enumerate(wb_root.findall(f".//{{{_SS_NS}}}sheet")):
@@ -431,11 +604,25 @@ def isolate_xlsx_sheet_preserving_drawings(src: Path, dst: Path, target_sheet: s
                     break
 
         ws_bytes: bytes | None = None
-        if target_ws_path and target_ws_path in zin.namelist():
+        if target_ws_path and target_ws_path in zin.namelist() and "chartsheets/" not in target_ws_path:
+            shared_strings = _load_shared_strings(zin)
+            visible_xfs, wrapped_xfs = _load_style_flags(zin)
             ws_root = ET.fromstring(zin.read(target_ws_path))
+            _strip_manual_page_breaks(ws_root)
+            _trim_trailing_empty_styled_cells(ws_root, zin, target_ws_path)
+            compact_worksheet_xml(
+                ws_root,
+                zin,
+                target_ws_path,
+                shared_strings=shared_strings,
+                visible_xfs=visible_xfs,
+                wrapped_xfs=wrapped_xfs,
+            )
             page_setup = _ensure_page_setup(ws_root)
-            page_setup.attrib["paperSize"] = "8"  # A3
-            page_setup.attrib["orientation"] = "landscape"
+            page_setup.attrib.clear()
+            page_setup.attrib["paperWidth"] = "420mm"
+            page_setup.attrib["paperHeight"] = "3500mm"
+            page_setup.attrib["orientation"] = "portrait"
             page_setup.attrib["fitToWidth"] = "1"
             page_setup.attrib["fitToHeight"] = "0"
             ws_bytes = ET.tostring(ws_root, encoding="utf-8", xml_declaration=True)
@@ -451,7 +638,7 @@ def isolate_xlsx_sheet_preserving_drawings(src: Path, dst: Path, target_sheet: s
                     zout.writestr(item.filename, zin.read(item.filename))
 
 
-def prepare_tall_paper_xlsx(src: Path, dst: Path) -> None:
+def prepare_tall_paper_xlsx(src: Path, dst: Path, *, unhide_all: bool = True) -> None:
     """Create a copy of `src` with compacted blank gaps and tall continuous paper (`420mm x 3500mm`, `fitToWidth=1`)."""
     _register_ss_namespaces()
     with zipfile.ZipFile(src, "r") as zin, zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED) as zout:
@@ -459,8 +646,20 @@ def prepare_tall_paper_xlsx(src: Path, dst: Path) -> None:
         visible_xfs, wrapped_xfs = _load_style_flags(zin)
         for item in zin.infolist():
             data = zin.read(item.filename)
-            if item.filename.startswith("xl/worksheets/sheet") and item.filename.endswith(".xml"):
+            if item.filename == "xl/workbook.xml":
+                wb_root = ET.fromstring(data)
+                wb_changed = _strip_print_areas(wb_root)
+                if unhide_all:
+                    for sh in wb_root.findall(f".//{{{_SS_NS}}}sheet"):
+                        if "state" in sh.attrib:
+                            sh.attrib.pop("state", None)
+                            wb_changed = True
+                if wb_changed:
+                    data = ET.tostring(wb_root, encoding="utf-8", xml_declaration=True)
+            elif item.filename.startswith("xl/worksheets/sheet") and item.filename.endswith(".xml"):
                 ws_root = ET.fromstring(data)
+                _strip_manual_page_breaks(ws_root)
+                _trim_trailing_empty_styled_cells(ws_root, zin, item.filename)
                 compact_worksheet_xml(
                     ws_root,
                     zin,

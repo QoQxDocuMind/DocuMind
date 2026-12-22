@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
@@ -64,8 +65,20 @@ def _validate_pdf(src: Path) -> None:
         doc.close()
 
 
-def validate(input_path: str | Path) -> None:
-    """Validate that `input_path` exists, is non-empty, and is neither encrypted nor corrupted."""
+def compute_file_sha256(input_path: str | Path) -> str:
+    """Compute hex SHA-256 digest of `input_path` using streaming reads."""
+    h = hashlib.sha256()
+    with Path(input_path).open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def validate(input_path: str | Path) -> str:
+    """Validate that `input_path` exists, is non-empty, and is neither encrypted nor corrupted.
+
+    Returns the lowercase hex SHA-256 digest of the validated source file.
+    """
     src = Path(input_path).resolve()
     if not src.exists():
         raise FileNotFoundError(f"Input file not found: {src}")
@@ -79,3 +92,4 @@ def validate(input_path: str | Path) -> None:
         _validate_ooxml(src, _OOXML_REQUIRED_PARTS[ext])
     elif ext == ".pdf":
         _validate_pdf(src)
+    return compute_file_sha256(src)

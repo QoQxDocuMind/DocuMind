@@ -76,6 +76,8 @@ def crop_block_image(
     if page_idx < 0 or page_idx >= len(pdf_doc):
         return None
     if page_idx not in page_cache:
+        if len(page_cache) >= 3:
+            page_cache.pop(next(iter(page_cache)))
         page_cache[page_idx] = pdf_doc[page_idx].render(scale=2.0).to_pil().convert("RGB")
     pil_img = page_cache[page_idx]
     iw, ih = pil_img.size
@@ -234,41 +236,138 @@ def _normalize_formula_strike(latex: str) -> str:
 
 _LOG = logging.getLogger(__name__)
 _STRIKE_TAGS = {"del", "s", "strike"}
+_CELL_TAGS = {"td", "th"}
+_SPLIT_STRIP_RE = re.compile(r"[\s/\\]+")
 
 
-class _TableContent(HTMLParser):
-    """Record markup and text with strikethrough wrappers removed to verify VLM did not alter table structure."""
+class _TableCellExtractor(HTMLParser):
+    """Extract cell spans and structural shape from an HTML table (ignoring `thead`/`tbody` wrappers)."""
 
     def __init__(self, html_str: str) -> None:
-        super().__init__()
-        self.parts: list[tuple[Any, ...]] = []
-        self.depth = 0
+        super().__init__(convert_charrefs=False)
+        self.src = html_str
+        self.rows: list[list[tuple[str, str]]] = []  # per-row list of (rowspan, colspan)
+        self.cells: list[dict[str, Any]] = []
         self.valid = True
+        self._in_row = False
+        self._cur_row: list[tuple[str, str]] = []
+        self._cell_depth = 0
+        self._strike_depth = 0
+        self._cur_cell: dict[str, Any] | None = None
+        self._line_offsets: list[int] = [0]
+        for idx, ch in enumerate(html_str):
+            if ch == "\n":
+                self._line_offsets.append(idx + 1)
         self.feed(html_str)
         self.close()
+        if self._strike_depth != 0 or self._cell_depth != 0:
+            self.valid = False
+
+    def _offset(self) -> int:
+        line, col = self.getpos()
+        return self._line_offsets[line - 1] + col
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag in _STRIKE_TAGS:
+        t = tag.lower()
+        if t in _STRIKE_TAGS:
             self.valid &= not attrs
-            self.depth += 1
-        else:
-            self.parts.append(("start", tag, sorted(dict(attrs).items())))
+            self._strike_depth += 1
+            if self._cur_cell is not None:
+                self._cur_cell["has_strike"] = True
+            return
+        if t == "tr":
+            self._in_row = True
+            self._cur_row = []
+            return
+        if t in _CELL_TAGS:
+            if self._cell_depth == 0:
+                ad = {k.lower(): (v or "1") for k, v in attrs}
+                self._cur_row.append((ad.get("rowspan", "1"), ad.get("colspan", "1")))
+                start_text = self.get_starttag_text() or ""
+                inner_start = self._offset() + len(start_text)
+                self._cur_cell = {
+                    "inner_start": inner_start,
+                    "inner_end": inner_start,
+                    "plain_parts": [],
+                    "non_struck_parts": [],
+                    "has_strike": False,
+                }
+            self._cell_depth += 1
 
     def handle_endtag(self, tag: str) -> None:
-        if tag in _STRIKE_TAGS:
-            self.depth -= 1
-            self.valid &= self.depth >= 0
-        else:
-            self.parts.append(("end", tag))
+        t = tag.lower()
+        if t in _STRIKE_TAGS:
+            self._strike_depth -= 1
+            self.valid &= self._strike_depth >= 0
+            return
+        if t in _CELL_TAGS and self._cell_depth > 0:
+            self._cell_depth -= 1
+            if self._cell_depth == 0 and self._cur_cell is not None:
+                self._cur_cell["inner_end"] = self._offset()
+                self._cur_cell["inner_html"] = self.src[self._cur_cell["inner_start"] : self._cur_cell["inner_end"]]
+                self._cur_cell["plain"] = "".join(self._cur_cell["plain_parts"])
+                self._cur_cell["fully_struck"] = (
+                    self._cur_cell["has_strike"]
+                    and bool(self._cur_cell["plain"].strip())
+                    and not "".join(self._cur_cell["non_struck_parts"]).strip()
+                )
+                self.cells.append(self._cur_cell)
+                self._cur_cell = None
+            return
+        if t == "tr" and self._in_row:
+            self.rows.append(self._cur_row)
+            self._in_row = False
 
     def handle_data(self, data: str) -> None:
-        if self.parts and self.parts[-1][0] == "text":
-            self.parts[-1] = ("text", self.parts[-1][1] + data)
-        else:
-            self.parts.append(("text", data))
+        if self._cur_cell is not None:
+            self._cur_cell["plain_parts"].append(data)
+            if self._strike_depth == 0:
+                self._cur_cell["non_struck_parts"].append(data)
 
-    def signature(self) -> list[tuple[Any, ...]]:
-        return [part for part in self.parts if part[0] != "text" or part[1].strip()]
+    def handle_entityref(self, name: str) -> None:
+        self.handle_data(f"&{name};")
+
+    def handle_charref(self, name: str) -> None:
+        self.handle_data(f"&#{name};")
+
+
+def _norm_ws(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _merge_table_strikethrough(orig_html: str, candidate_html: str) -> str | None:
+    """Safely merge VLM `<del>` tags and split-header `/` normalization into `orig_html` cell-by-cell."""
+    orig = _TableCellExtractor(orig_html)
+    cand = _TableCellExtractor(candidate_html)
+    if not cand.valid or not orig.cells or orig.rows != cand.rows or len(orig.cells) != len(cand.cells):
+        return None
+
+    out_chunks: list[str] = []
+    cursor = 0
+    changed = False
+    for idx, (oc, cc) in enumerate(zip(orig.cells, cand.cells)):
+        o_plain = oc["plain"]
+        c_plain = cc["plain"]
+        replacement: str | None = None
+
+        if _norm_ws(o_plain) == _norm_ws(c_plain):
+            if cc["has_strike"] and cc["inner_html"] != oc["inner_html"]:
+                replacement = cc["inner_html"]
+        elif idx == 0 and "/" in c_plain and _SPLIT_STRIP_RE.sub("", o_plain) == _SPLIT_STRIP_RE.sub("", c_plain):
+            replacement = cc["inner_html"]
+        elif cc["fully_struck"] and o_plain.strip() and not oc["has_strike"]:
+            replacement = f"<del>{oc['inner_html']}</del>"
+
+        if replacement is not None:
+            out_chunks.append(orig_html[cursor : oc["inner_start"]])
+            out_chunks.append(replacement)
+            cursor = oc["inner_end"]
+            changed = True
+
+    if not changed:
+        return None
+    out_chunks.append(orig_html[cursor:])
+    return "".join(out_chunks)
 
 
 def _sanitize_annotated_table_html(html_s: str) -> str:
@@ -360,13 +459,11 @@ async def annotate_block_with_vlm_async(
         annotated_html = _sanitize_annotated_table_html(res.annotated_table_html)
         orig_html = (payload.get("html") or "").strip()
         if orig_html:
-            original = _TableContent(orig_html)
-            candidate = _TableContent(annotated_html)
-            if not candidate.valid or candidate.depth or original.signature() != candidate.signature():
-                _LOG.warning("Rejected strikethrough rewrite of table %s: content or structure changed", block.get("id"))
+            merged_html = _merge_table_strikethrough(orig_html, annotated_html)
+            if merged_html is None:
+                _LOG.warning("Rejected strikethrough rewrite of table %s: no valid cell updates or structure mismatch", block.get("id"))
                 return False
-            if annotated_html == orig_html:
-                return False
+            annotated_html = merged_html
         payload["html"] = annotated_html
         block["payload"] = payload
         return True

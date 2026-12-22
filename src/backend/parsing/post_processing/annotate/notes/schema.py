@@ -7,6 +7,8 @@ import unicodedata
 from dataclasses import dataclass, field
 from typing import Any
 
+from backend.parsing.post_processing.annotate.xlsx.location import make_sheet_location
+
 _WS_RE = re.compile(r"\s+")
 _PUNCT_STRIP_RE = re.compile(r"[\s/|:：\-—–·•.,;!?()（）\[\]【】「」『』<>\"'`~]+")
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
@@ -120,6 +122,17 @@ def build_comment_block(
     if item.cell_ref:
         payload["cell_ref"] = item.cell_ref
 
+    provenance: dict[str, Any] = {
+        "page_no": page_no,
+        "page_end": None,
+        "bbox": list(bbox) if bbox else None,
+        "source_backend": item.source_backend,
+        "source_label": item.source_label,
+        "source_id": item.source_id or f"cm_{item.comment_id}",
+    }
+    if item.sheet_name and item.cell_ref:
+        provenance["location"] = make_sheet_location(item.sheet_name, item.cell_ref)
+
     return {
         "id": block_id,
         "order": 0,
@@ -128,14 +141,7 @@ def build_comment_block(
         "text": item.text,
         "payload": payload,
         "enrichment": None,
-        "provenance": {
-            "page_no": page_no,
-            "page_end": None,
-            "bbox": list(bbox) if bbox else None,
-            "source_backend": item.source_backend,
-            "source_label": item.source_label,
-            "source_id": item.source_id or f"cm_{item.comment_id}",
-        },
+        "provenance": provenance,
         "include_in_markdown": True,
     }
 
