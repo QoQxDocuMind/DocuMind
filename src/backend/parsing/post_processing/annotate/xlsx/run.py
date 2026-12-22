@@ -33,6 +33,10 @@ from backend.parsing.post_processing.annotate.xlsx.links import (
     extract_xlsx_charts,
     link_xlsx_blocks,
 )
+from backend.parsing.post_processing.annotate.xlsx.location import (
+    load_xlsx_sheet_occupancy_from_zip,
+    trim_table_sheet_location,
+)
 from backend.parsing.post_processing.annotate.xlsx.metadata import (
     extract_xlsx_metadata,
     metadata_in_range,
@@ -81,6 +85,7 @@ def run_xlsx_annotate(
             row_signals = build_sheet_row_signals(zin)
             c_data = extract_xlsx_controls_and_visio(zin)
             ch_data = extract_xlsx_charts(zin)
+            occ_by_sheet = load_xlsx_sheet_occupancy_from_zip(zin)
     except Exception as exc:
         logger.warning("XLSX annotate failed for %s: %s", src.name, exc, exc_info=True)
         if on_progress is not None:
@@ -100,6 +105,11 @@ def run_xlsx_annotate(
             continue
 
         btype = str(blk.get("type") or "")
+        if btype == "table":
+            trimmed_loc = trim_table_sheet_location(loc, occ_by_sheet.get(sheet))
+            if trimmed_loc is not None and trimmed_loc.get("address") != addr:
+                prov["location"] = trimmed_loc
+                addr = str(trimmed_loc["address"])
         ann: dict[str, Any] = {}
 
         # Mức 1: Formulas, Formula Notes, Hidden rows/cols, Structural metadata

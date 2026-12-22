@@ -754,90 +754,136 @@ def _load_bordered_xf_ids(zin: zipfile.ZipFile) -> set[int]:
     return bordered_xfs
 
 
+def load_xlsx_sheet_occupancy_from_zip(zin: zipfile.ZipFile) -> dict[str, SheetOccupancy]:
+    """Load per-sheet non-empty (with merged-cell expansion) and bordered cell coordinates from an open ZIP."""
+    out: dict[str, SheetOccupancy] = {}
+    try:
+        names = set(zin.namelist())
+        if "xl/workbook.xml" not in names or "xl/_rels/workbook.xml.rels" not in names:
+            return {}
+
+        bordered_xfs = _load_bordered_xf_ids(zin)
+        shared_strings = _load_shared_strings(zin)
+
+        rels_root = ET.fromstring(zin.read("xl/_rels/workbook.xml.rels"))
+        rid_to_path: dict[str, str] = {}
+        for rel in rels_root.findall(f"{{{_PKG_REL_NS}}}Relationship"):
+            rid = rel.attrib.get("Id") or ""
+            target = (rel.attrib.get("Target") or "").lstrip("/")
+            if rid and target:
+                rid_to_path[rid] = target if target.startswith("xl/") else f"xl/{target}"
+
+        wb_root = ET.fromstring(zin.read("xl/workbook.xml"))
+        for sh in wb_root.findall(f".//{{{_SS_NS}}}sheet"):
+            sname = sh.attrib.get("name") or ""
+            rid = sh.attrib.get(f"{{{_REL_NS}}}id") or ""
+            ws_path = rid_to_path.get(rid, "")
+            if not sname or ws_path not in names:
+                continue
+
+            ws_root = ET.fromstring(zin.read(ws_path))
+            non_empty: set[tuple[int, int]] = set()
+            bordered: set[tuple[int, int]] = set()
+
+            sd = ws_root.find(f"{{{_SS_NS}}}sheetData")
+            if sd is not None:
+                for cell in sd.iter(f"{{{_SS_NS}}}c"):
+                    parsed = parse_a1_ref(cell.attrib.get("r") or "")
+                    if parsed is None:
+                        continue
+                    xf_id = int(cell.attrib.get("s") or "0")
+                    if xf_id in bordered_xfs:
+                        bordered.add(parsed)
+                    ctype = cell.attrib.get("t") or ""
+                    val_text = ""
+                    if ctype == "s":
+                        v_el = cell.find(f"{{{_SS_NS}}}v")
+                        if v_el is not None and (v_el.text or "").isdigit():
+                            si = int(v_el.text)
+                            val_text = shared_strings[si] if si < len(shared_strings) else ""
+                    elif ctype == "inlineStr":
+                        is_el = cell.find(f"{{{_SS_NS}}}is")
+                        if is_el is not None:
+                            val_text = "".join(t.text or "" for t in is_el.iter(f"{{{_SS_NS}}}t"))
+                    else:
+                        v_el = cell.find(f"{{{_SS_NS}}}v")
+                        if v_el is not None and v_el.text is not None:
+                            val_text = v_el.text
+                    if val_text.strip() or cell.find(f"{{{_SS_NS}}}f") is not None:
+                        non_empty.add(parsed)
+
+            mc_el = ws_root.find(f"{{{_SS_NS}}}mergeCells")
+            if mc_el is not None:
+                for mc in mc_el.findall(f"{{{_SS_NS}}}mergeCell"):
+                    b = parse_a1_range(mc.attrib.get("ref") or "")
+                    if b is None:
+                        continue
+                    c0, r0, c1, r1 = b
+                    anchor = (c0, r0)
+                    if anchor in non_empty:
+                        for rr in range(r0, r1 + 1):
+                            for cc in range(c0, c1 + 1):
+                                non_empty.add((cc, rr))
+                    if anchor in bordered:
+                        for rr in range(r0, r1 + 1):
+                            for cc in range(c0, c1 + 1):
+                                bordered.add((cc, rr))
+
+            out[sname] = SheetOccupancy(non_empty_cells=non_empty, bordered_cells=bordered)
+    except Exception:
+        return {}
+    return out
+
+
 def load_xlsx_sheet_occupancy(xlsx_path: str | Path) -> dict[str, SheetOccupancy]:
     """Load per-sheet non-empty and bordered cell coordinates from an `.xlsx` file."""
     src = Path(xlsx_path)
     if not src.exists() or src.suffix.lower() != ".xlsx":
         return {}
-
-    out: dict[str, SheetOccupancy] = {}
     try:
         with zipfile.ZipFile(src, "r") as zin:
-            names = set(zin.namelist())
-            if "xl/workbook.xml" not in names or "xl/_rels/workbook.xml.rels" not in names:
-                return {}
-
-            bordered_xfs = _load_bordered_xf_ids(zin)
-            shared_strings = _load_shared_strings(zin)
-
-            rels_root = ET.fromstring(zin.read("xl/_rels/workbook.xml.rels"))
-            rid_to_path: dict[str, str] = {}
-            for rel in rels_root.findall(f"{{{_PKG_REL_NS}}}Relationship"):
-                rid = rel.attrib.get("Id") or ""
-                target = (rel.attrib.get("Target") or "").lstrip("/")
-                if rid and target:
-                    rid_to_path[rid] = target if target.startswith("xl/") else f"xl/{target}"
-
-            wb_root = ET.fromstring(zin.read("xl/workbook.xml"))
-            for sh in wb_root.findall(f".//{{{_SS_NS}}}sheet"):
-                sname = sh.attrib.get("name") or ""
-                rid = sh.attrib.get(f"{{{_REL_NS}}}id") or ""
-                ws_path = rid_to_path.get(rid, "")
-                if not sname or ws_path not in names:
-                    continue
-
-                ws_root = ET.fromstring(zin.read(ws_path))
-                non_empty: set[tuple[int, int]] = set()
-                bordered: set[tuple[int, int]] = set()
-
-                sd = ws_root.find(f"{{{_SS_NS}}}sheetData")
-                if sd is not None:
-                    for cell in sd.iter(f"{{{_SS_NS}}}c"):
-                        parsed = parse_a1_ref(cell.attrib.get("r") or "")
-                        if parsed is None:
-                            continue
-                        xf_id = int(cell.attrib.get("s") or "0")
-                        if xf_id in bordered_xfs:
-                            bordered.add(parsed)
-                        ctype = cell.attrib.get("t") or ""
-                        val_text = ""
-                        if ctype == "s":
-                            v_el = cell.find(f"{{{_SS_NS}}}v")
-                            if v_el is not None and (v_el.text or "").isdigit():
-                                si = int(v_el.text)
-                                val_text = shared_strings[si] if si < len(shared_strings) else ""
-                        elif ctype == "inlineStr":
-                            is_el = cell.find(f"{{{_SS_NS}}}is")
-                            if is_el is not None:
-                                val_text = "".join(t.text or "" for t in is_el.iter(f"{{{_SS_NS}}}t"))
-                        else:
-                            v_el = cell.find(f"{{{_SS_NS}}}v")
-                            if v_el is not None and v_el.text is not None:
-                                val_text = v_el.text
-                        if val_text.strip() or cell.find(f"{{{_SS_NS}}}f") is not None:
-                            non_empty.add(parsed)
-
-                mc_el = ws_root.find(f"{{{_SS_NS}}}mergeCells")
-                if mc_el is not None:
-                    for mc in mc_el.findall(f"{{{_SS_NS}}}mergeCell"):
-                        b = parse_a1_range(mc.attrib.get("ref") or "")
-                        if b is None:
-                            continue
-                        c0, r0, c1, r1 = b
-                        anchor = (c0, r0)
-                        if anchor in non_empty:
-                            for rr in range(r0, r1 + 1):
-                                for cc in range(c0, c1 + 1):
-                                    non_empty.add((cc, rr))
-                        if anchor in bordered:
-                            for rr in range(r0, r1 + 1):
-                                for cc in range(c0, c1 + 1):
-                                    bordered.add((cc, rr))
-
-                out[sname] = SheetOccupancy(non_empty_cells=non_empty, bordered_cells=bordered)
+            return load_xlsx_sheet_occupancy_from_zip(zin)
     except Exception:
         return {}
-    return out
+
+
+def trim_table_sheet_location(
+    loc: dict[str, str] | None,
+    occ: SheetOccupancy | None,
+) -> dict[str, str] | None:
+    """Tighten a table `SheetLocation` by trimming completely empty outer columns (left/right) and
+    outer rows (top/bottom) based strictly on `occ.non_empty_cells` (merged cells already expanded).
+
+    If no non-empty cells exist inside the range (e.g. a raster picture of a table), returns `loc` unchanged.
+    """
+    if not loc or occ is None or loc.get("kind") != "sheet":
+        return loc
+    bounds = parse_a1_range(loc.get("address") or "")
+    if bounds is None:
+        return loc
+    left, top, right, bottom = bounds
+    non_empty = occ.non_empty_cells
+    if not non_empty:
+        return loc
+
+    min_c: int | None = None
+    max_c: int | None = None
+    min_r: int | None = None
+    max_r: int | None = None
+    for c, r in non_empty:
+        if left <= c <= right and top <= r <= bottom:
+            if min_c is None or c < min_c:
+                min_c = c
+            if max_c is None or c > max_c:
+                max_c = c
+            if min_r is None or r < min_r:
+                min_r = r
+            if max_r is None or r > max_r:
+                max_r = r
+
+    if min_c is None or max_c is None or min_r is None or max_r is None:
+        return loc
+    return make_sheet_location(loc["sheet"], format_a1_range(min_c, min_r, max_c, max_r))
 
 
 def snap_sheet_location_to_xml(
