@@ -12,6 +12,31 @@ x-common: &common
   logging: *default-logging
 
 services:
+  postgres:
+    <<: *common
+    image: paradedb/paradedb:latest-pg16
+    ports:
+      - "127.0.0.1:5432:5432"
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER:-documind}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-documind}
+      - POSTGRES_DB=${POSTGRES_DB:-documind}
+    volumes:
+      - documind_pgdata:/var/lib/postgresql/data
+    stop_grace_period: 20s
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 2G
+          pids: 256
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-documind} -d ${POSTGRES_DB:-documind}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
   backend:
     <<: *common
     build:
@@ -25,6 +50,10 @@ services:
         required: false
     environment:
       - OFFICE_COM_URL=http://host.docker.internal:8001
+      - DATABASE_URL=postgresql://${POSTGRES_USER:-documind}:${POSTGRES_PASSWORD:-documind}@postgres:5432/${POSTGRES_DB:-documind}
+    depends_on:
+      postgres:
+        condition: service_healthy
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
@@ -82,3 +111,4 @@ services:
 
 volumes:
   documind_model_cache:
+  documind_pgdata:

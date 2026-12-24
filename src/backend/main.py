@@ -20,7 +20,14 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
 
+from backend.indexing.config import IndexingConfig
+from backend.indexing.embedder import create_embedder
+from backend.indexing.run import index_document, index_document_set
+from backend.indexing.search import build_document_map, expand_context, query_table, search_hybrid
+from backend.indexing.store import delete_document as delete_indexed_document
+from backend.indexing.store import delete_document_set
 from backend.parsing.parser.engines.docling import warmup_docling
 from backend.parsing.post_processing.render.run import render_block
 from backend.parsing.pre_processing.normalize import convert_with_libreoffice
@@ -270,7 +277,15 @@ def _rewrite_preview_images(md: str, doc_id: str, base_url: str = "") -> str:
     return out
 
 
-def _run_parse_job(doc_id: str, input_path: Path, do_enrich: bool, do_annotate: bool = True) -> None:
+def _run_pipeline_job(
+    doc_id: str,
+    input_path: Path,
+    do_enrich: bool,
+    do_annotate: bool = True,
+    do_index: bool = True,
+    document_set_id: str = "default",
+) -> None:
+    """Background document pipeline: `parse -> index` (and optional `delta`/`full` audit)."""
     t0 = time.perf_counter()
 
     def _on_progress(stage: str, action: str, message: str) -> None:
@@ -284,6 +299,21 @@ def _run_parse_job(doc_id: str, input_path: Path, do_enrich: bool, do_annotate: 
             do_annotate=do_annotate,
             on_progress=_on_progress,
         )
+        index_stats: dict[str, Any] | None = None
+        if do_index:
+            _append_log(doc_id, "index", "start", f"Indexing into DocumentSet '{document_set_id}'...")
+            idx_res = index_document(res.unified_json_path, document_set_id)
+            index_stats = idx_res.model_dump()
+            if idx_res.skipped:
+                _append_log(doc_id, "index", "cached", "Skipped indexing (SHA256 cache hit)")
+            else:
+                _append_log(
+                    doc_id,
+                    "index",
+                    "done",
+                    f"Indexed {idx_res.num_units} unit(s), {idx_res.num_edges} edge(s), {idx_res.num_table_rows} table row(s)",
+                )
+
         elapsed = time.perf_counter() - t0
         tok_total = (res.metrics.get("tokens") or {}).get("total", 0)
         cost_usd = float(res.metrics.get("cost_usd") or 0.0)
@@ -301,6 +331,8 @@ def _run_parse_job(doc_id: str, input_path: Path, do_enrich: bool, do_annotate: 
             status="done",
             red_flags=list(res.red_flags),
             metrics=res.metrics,
+            document_set_id=document_set_id,
+            index_stats=index_stats,
             error=None,
             finished_at=_now_iso(),
         )
@@ -343,10 +375,13 @@ async def upload_document(
     file: UploadFile = File(...),
     do_enrich: bool = Form(True),
     do_annotate: bool = Form(True),
+    do_index: bool = Form(True),
+    document_set_id: str = Form("default"),
 ) -> dict[str, Any]:
     if not file.filename:
         raise HTTPException(status_code=400, detail="Missing filename")
 
+    set_id = (document_set_id or "default").strip() or "default"
     doc_id = _make_doc_id(file.filename)
     ext = Path(file.filename).suffix.lower()
     saved_name = f"{doc_id}{ext}"
@@ -362,13 +397,15 @@ async def upload_document(
         stage="pre",
         do_enrich=do_enrich,
         do_annotate=do_annotate,
+        do_index=do_index,
+        document_set_id=set_id,
         red_flags=[],
         logs=[{"ts": now, "stage": "pre", "action": "upload", "message": f"Uploaded {file.filename}"}],
         error=None,
         created_at=now,
         finished_at=None,
     )
-    _executor.submit(_run_parse_job, doc_id, saved_path, do_enrich, do_annotate)
+    _executor.submit(_run_pipeline_job, doc_id, saved_path, do_enrich, do_annotate, do_index, set_id)
     return _decorate_record(rec)
 
 
@@ -553,8 +590,14 @@ def delete_document(doc_id: str) -> dict[str, str]:
         reg = _load_registry()
         if doc_id not in reg:
             raise HTTPException(status_code=404, detail=f"Document '{doc_id}' not found")
-        reg.pop(doc_id)
+        rec = reg.pop(doc_id)
         _save_registry(reg)
+
+    set_id = str(rec.get("document_set_id") or "default")
+    try:
+        delete_indexed_document(IndexingConfig.from_env(), set_id, doc_id)
+    except Exception:
+        pass
 
     out_dir = OUTPUTS_DIR / doc_id
     if out_dir.exists():
@@ -562,3 +605,107 @@ def delete_document(doc_id: str) -> dict[str, str]:
     for inp in INPUTS_DIR.glob(f"{doc_id}.*"):
         inp.unlink(missing_ok=True)
     return {"deleted": doc_id}
+
+
+# === Indexing API (ParadeDB: BM25 + pgvector HNSW + Structural Edges) ===
+
+
+class IndexSetRequest(BaseModel):
+    doc_ids: list[str] = Field(min_length=1)
+    force: bool = False
+
+
+class HybridSearchRequest(BaseModel):
+    query: str = Field(min_length=1)
+    top_k: int = Field(default=10, ge=1, le=100)
+    doc_ids: list[str] | None = None
+    include_deprecated: bool = False
+    per_doc_cap: int | None = None
+
+
+@app.post("/api/indexing/sets/{set_id}/index")
+def api_index_document_set(set_id: str, body: IndexSetRequest) -> dict[str, Any]:
+    """Index existing parsed `unified.json` outputs into a ParadeDB `DocumentSet`."""
+    sources: list[Path] = []
+    for doc_id in body.doc_ids:
+        jp = OUTPUTS_DIR / doc_id / f"{doc_id}.json"
+        if not jp.is_file():
+            raise HTTPException(status_code=404, detail=f"Parsed JSON not found for doc_id='{doc_id}'")
+        sources.append(jp)
+    results = index_document_set(sources, set_id, force=body.force)
+    return {"document_set_id": set_id, "results": [r.model_dump() for r in results]}
+
+
+@app.post("/api/indexing/sets/{set_id}/search")
+def api_search_hybrid(set_id: str, body: HybridSearchRequest) -> dict[str, Any]:
+    """Run BM25 + Vector + RRF hybrid search on a `DocumentSet`."""
+    cfg = IndexingConfig.from_env()
+    emb = create_embedder(cfg)
+    hits = search_hybrid(
+        cfg,
+        emb,
+        set_id,
+        body.query,
+        top_k=body.top_k,
+        doc_ids=body.doc_ids,
+        include_deprecated=body.include_deprecated,
+        per_doc_cap=body.per_doc_cap,
+    )
+    return {"document_set_id": set_id, "hits": [h.model_dump() for h in hits]}
+
+
+@app.get("/api/indexing/sets/{set_id}/units/{unit_id}/context")
+def api_expand_context(set_id: str, unit_id: str) -> dict[str, Any]:
+    """Return a unit's raw content, global document notes, and 1-hop `edges` neighbors."""
+    ctx = expand_context(IndexingConfig.from_env(), set_id, unit_id)
+    if ctx is None:
+        raise HTTPException(status_code=404, detail=f"Unit '{unit_id}' not found in set '{set_id}'")
+    return ctx.model_dump()
+
+
+@app.get("/api/indexing/sets/{set_id}/tables/{doc_id}/{table_block_id}")
+def api_query_table(
+    set_id: str,
+    doc_id: str,
+    table_block_id: str,
+    keyword: str | None = None,
+    start_row: int = 0,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Query rows of a large table from `table_rows` (or fallback `units`)."""
+    rows = query_table(
+        IndexingConfig.from_env(),
+        set_id,
+        doc_id,
+        table_block_id,
+        keyword=keyword,
+        start_row=start_row,
+        limit=limit,
+    )
+    return {"document_set_id": set_id, "doc_id": doc_id, "table_block_id": table_block_id, "rows": rows}
+
+
+@app.get("/api/indexing/sets/{set_id}/map")
+def api_document_map(
+    set_id: str,
+    target_doc_ids: str | None = None,
+    top_keywords: int = 40,
+    top_pairs: int = 30,
+) -> dict[str, Any]:
+    """Build `DocumentMap` (`Table of Contents`, `Cross-Doc Keywords`, `Similar Chunks`) for Auditing."""
+    targets = [d.strip() for d in target_doc_ids.split(",") if d.strip()] if target_doc_ids else None
+    dmap = build_document_map(
+        IndexingConfig.from_env(),
+        set_id,
+        target_doc_ids=targets,
+        top_keywords=top_keywords,
+        top_pairs=top_pairs,
+    )
+    return dmap.model_dump()
+
+
+@app.delete("/api/indexing/sets/{set_id}")
+def api_delete_document_set(set_id: str) -> dict[str, str]:
+    """Delete all indexed documents, units, edges, and table rows for a `DocumentSet`."""
+    delete_document_set(IndexingConfig.from_env(), set_id)
+    return {"deleted_set": set_id}
