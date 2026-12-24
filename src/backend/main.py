@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -22,6 +22,8 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from backend.auditing.config import AuditingConfig
+from backend.auditing.run import resume_audit, run_audit
 from backend.indexing.config import IndexingConfig
 from backend.indexing.embedder import create_embedder
 from backend.indexing.run import index_document, index_document_set
@@ -284,8 +286,9 @@ def _run_pipeline_job(
     do_annotate: bool = True,
     do_index: bool = True,
     document_set_id: str = "default",
+    audit_mode: Literal["none", "delta", "full"] = "none",
 ) -> None:
-    """Background document pipeline: `parse -> index` (and optional `delta`/`full` audit)."""
+    """Background document pipeline: `parse -> index -> optional audit (delta | full)`."""
     t0 = time.perf_counter()
 
     def _on_progress(stage: str, action: str, message: str) -> None:
@@ -314,6 +317,20 @@ def _run_pipeline_job(
                     f"Indexed {idx_res.num_units} unit(s), {idx_res.num_edges} edge(s), {idx_res.num_table_rows} table row(s)",
                 )
 
+        audit_summary: dict[str, Any] | None = None
+        if do_index and audit_mode in ("delta", "full"):
+            targets = [doc_id] if audit_mode == "delta" else None
+            _append_log(doc_id, "audit", "start", f"Running {audit_mode} audit on DocumentSet '{document_set_id}'...")
+            audit_res = run_audit(document_set_id, target_doc_ids=targets)
+            audit_summary = {
+                "run_id": audit_res.get("run_id"),
+                "status": audit_res.get("status"),
+                "report_path": audit_res.get("report_path"),
+                "summary": (audit_res.get("report") or {}).get("summary"),
+            }
+            n_find = ((audit_summary.get("summary") or {}).get("total_findings")) or 0
+            _append_log(doc_id, "audit", "done", f"Audit completed ({n_find} finding(s), run_id={audit_summary['run_id']})")
+
         elapsed = time.perf_counter() - t0
         tok_total = (res.metrics.get("tokens") or {}).get("total", 0)
         cost_usd = float(res.metrics.get("cost_usd") or 0.0)
@@ -333,6 +350,7 @@ def _run_pipeline_job(
             metrics=res.metrics,
             document_set_id=document_set_id,
             index_stats=index_stats,
+            audit_summary=audit_summary,
             error=None,
             finished_at=_now_iso(),
         )
@@ -377,6 +395,7 @@ async def upload_document(
     do_annotate: bool = Form(True),
     do_index: bool = Form(True),
     document_set_id: str = Form("default"),
+    audit_mode: Literal["none", "delta", "full"] = Form("none"),
 ) -> dict[str, Any]:
     if not file.filename:
         raise HTTPException(status_code=400, detail="Missing filename")
@@ -399,13 +418,14 @@ async def upload_document(
         do_annotate=do_annotate,
         do_index=do_index,
         document_set_id=set_id,
+        audit_mode=audit_mode,
         red_flags=[],
         logs=[{"ts": now, "stage": "pre", "action": "upload", "message": f"Uploaded {file.filename}"}],
         error=None,
         created_at=now,
         finished_at=None,
     )
-    _executor.submit(_run_pipeline_job, doc_id, saved_path, do_enrich, do_annotate, do_index, set_id)
+    _executor.submit(_run_pipeline_job, doc_id, saved_path, do_enrich, do_annotate, do_index, set_id, audit_mode)
     return _decorate_record(rec)
 
 
@@ -709,3 +729,61 @@ def api_delete_document_set(set_id: str) -> dict[str, str]:
     """Delete all indexed documents, units, edges, and table rows for a `DocumentSet`."""
     delete_document_set(IndexingConfig.from_env(), set_id)
     return {"deleted_set": set_id}
+
+
+# === Auditing API (LangGraph: plan -> trace -> verify -> report) ===
+
+
+class RunAuditRequest(BaseModel):
+    target_doc_ids: list[str] | None = None
+    require_plan_approval: bool = False
+
+
+class ResumeAuditRequest(BaseModel):
+    topics: list[dict[str, Any]]
+
+
+class ReviewFindingRequest(BaseModel):
+    review_status: Literal["open", "confirmed", "false_positive", "resolved"]
+
+
+@app.post("/api/auditing/sets/{set_id}/run")
+def api_run_audit(set_id: str, body: RunAuditRequest) -> dict[str, Any]:
+    """Run Full (`target_doc_ids=None`) or Delta (`target_doc_ids=[...]`) audit on a `DocumentSet`."""
+    base_cfg = AuditingConfig.from_env()
+    acfg = AuditingConfig(
+        **{**base_cfg.__dict__, "require_plan_approval": body.require_plan_approval}
+    )
+    return run_audit(set_id, target_doc_ids=body.target_doc_ids, audit_config=acfg)
+
+
+@app.post("/api/auditing/runs/{run_id}/resume")
+def api_resume_audit(run_id: str, body: ResumeAuditRequest) -> dict[str, Any]:
+    """Resume an interrupted HITL audit run with human-approved topics."""
+    return resume_audit(run_id, body.topics)
+
+
+@app.get("/api/auditing/runs/{run_id}")
+def api_get_audit_report(run_id: str) -> dict[str, Any]:
+    """Read a saved `audit_report.json` from `data/outputs/audits/<run_id>/`."""
+    acfg = AuditingConfig.from_env()
+    rp = acfg.outputs_root / run_id / "audit_report.json"
+    if not rp.is_file():
+        raise HTTPException(status_code=404, detail=f"Audit report not found for run_id='{run_id}'")
+    return json.loads(rp.read_text(encoding="utf-8"))
+
+
+@app.patch("/api/auditing/runs/{run_id}/findings/{finding_id}")
+def api_review_finding(run_id: str, finding_id: str, body: ReviewFindingRequest) -> dict[str, Any]:
+    """HITL 2 Post-Audit Review: update `review_status` (`confirmed` / `false_positive` / `resolved`)."""
+    acfg = AuditingConfig.from_env()
+    rp = acfg.outputs_root / run_id / "audit_report.json"
+    if not rp.is_file():
+        raise HTTPException(status_code=404, detail=f"Audit report not found for run_id='{run_id}'")
+    report = json.loads(rp.read_text(encoding="utf-8"))
+    for finding in report.get("findings") or []:
+        if finding.get("finding_id") == finding_id:
+            finding["review_status"] = body.review_status
+            rp.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+            return {"run_id": run_id, "finding_id": finding_id, "review_status": body.review_status}
+    raise HTTPException(status_code=404, detail=f"Finding '{finding_id}' not found in run '{run_id}'")

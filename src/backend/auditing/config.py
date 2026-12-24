@@ -1,0 +1,67 @@
+"""Configuration for `backend.auditing` (Model Tiering, loop caps, HITL, output paths)."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = (os.getenv(name) or "").strip().lower()
+    if not raw:
+        return default
+    return raw in ("1", "true", "yes", "on")
+
+
+@dataclass(frozen=True)
+class AuditingConfig:
+    strong_model: str = "anthropic/claude-sonnet-4.5"
+    fast_model: str = "anthropic/claude-haiku-5.5"
+    api_base_url: str = "https://openrouter.ai/api/v1"
+    api_key: str = ""
+    timeout_sec: float = 90.0
+
+    trace_max_steps: int = 5
+    verify_max_retries: int = 1
+    max_concurrency: int = 5
+    require_plan_approval: bool = False
+
+    max_topics: int = 12
+    top_keywords: int = 40
+    top_similar_pairs: int = 30
+
+    outputs_root: Path = Path("data/outputs/audits")
+    runs_root: Path = Path("data/outputs/runs")
+
+    @classmethod
+    def from_env(cls) -> AuditingConfig:
+        repo_root = Path(__file__).resolve().parents[3]
+        api_key = (
+            os.getenv("OPENROUTER_API_KEY")
+            or os.getenv("OPENAI_API_KEY")
+            or ""
+        ).strip()
+        default_fast = (os.getenv("OPENROUTER_MODEL") or "anthropic/claude-haiku-5.5").strip()
+        return cls(
+            strong_model=(os.getenv("AUDIT_STRONG_MODEL") or "anthropic/claude-sonnet-4.5").strip(),
+            fast_model=(os.getenv("AUDIT_FAST_MODEL") or default_fast).strip(),
+            api_base_url=(os.getenv("OPENROUTER_BASE_URL") or "https://openrouter.ai/api/v1").strip().rstrip("/"),
+            api_key=api_key,
+            trace_max_steps=max(1, _env_int("AUDIT_TRACE_MAX_STEPS", 5)),
+            verify_max_retries=max(0, _env_int("AUDIT_VERIFY_MAX_RETRIES", 1)),
+            max_concurrency=max(1, _env_int("AUDIT_MAX_CONCURRENCY", 5)),
+            require_plan_approval=_env_bool("AUDIT_REQUIRE_PLAN_APPROVAL", False),
+            outputs_root=repo_root / "data" / "outputs" / "audits",
+            runs_root=repo_root / "data" / "outputs" / "runs",
+        )

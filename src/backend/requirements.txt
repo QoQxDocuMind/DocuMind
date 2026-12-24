@@ -11,3 +11,5 @@ python-multipart
 pymupdf
 opencv-python-headless
 psycopg[binary]
+langgraph
+langchain-openai
