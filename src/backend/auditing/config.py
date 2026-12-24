@@ -26,8 +26,10 @@ def _env_bool(name: str, default: bool = False) -> bool:
 
 @dataclass(frozen=True)
 class AuditingConfig:
-    strong_model: str = "anthropic/claude-sonnet-4.5"
+    strong_model: str = "anthropic/claude-haiku-5.5"
     fast_model: str = "anthropic/claude-haiku-5.5"
+    strong_reasoning_effort: str = "high"
+    fast_reasoning_effort: str = "low"
     api_base_url: str = "https://openrouter.ai/api/v1"
     api_key: str = ""
     timeout_sec: float = 90.0
@@ -52,10 +54,12 @@ class AuditingConfig:
             or os.getenv("OPENAI_API_KEY")
             or ""
         ).strip()
-        default_fast = (os.getenv("OPENROUTER_MODEL") or "anthropic/claude-haiku-5.5").strip()
+        default_model = (os.getenv("OPENROUTER_MODEL") or "anthropic/claude-haiku-5.5").strip()
         return cls(
-            strong_model=(os.getenv("AUDIT_STRONG_MODEL") or "anthropic/claude-sonnet-4.5").strip(),
-            fast_model=(os.getenv("AUDIT_FAST_MODEL") or default_fast).strip(),
+            strong_model=(os.getenv("AUDIT_STRONG_MODEL") or default_model).strip(),
+            fast_model=(os.getenv("AUDIT_FAST_MODEL") or default_model).strip(),
+            strong_reasoning_effort=(os.getenv("AUDIT_STRONG_THINKING") or "high").strip().lower(),
+            fast_reasoning_effort=(os.getenv("AUDIT_FAST_THINKING") or "low").strip().lower(),
             api_base_url=(os.getenv("OPENROUTER_BASE_URL") or "https://openrouter.ai/api/v1").strip().rstrip("/"),
             api_key=api_key,
             trace_max_steps=max(1, _env_int("AUDIT_TRACE_MAX_STEPS", 5)),

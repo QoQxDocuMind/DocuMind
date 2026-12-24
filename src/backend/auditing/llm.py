@@ -13,9 +13,18 @@ from langchain_openai import ChatOpenAI
 from backend.auditing.config import AuditingConfig
 
 
-def _build_chat_model(config: AuditingConfig, model_name: str, *, temperature: float = 0.0) -> ChatOpenAI:
+def _build_chat_model(
+    config: AuditingConfig,
+    model_name: str,
+    *,
+    reasoning_effort: str | None = None,
+    temperature: float = 0.0,
+) -> ChatOpenAI:
     if not config.api_key:
         raise ValueError("Missing OPENROUTER_API_KEY (or OPENAI_API_KEY) for Auditing LLM.")
+    extra_body: dict[str, Any] | None = None
+    if reasoning_effort and reasoning_effort != "none":
+        extra_body = {"reasoning": {"effort": reasoning_effort}}
     return ChatOpenAI(
         model=model_name,
         api_key=config.api_key,
@@ -23,17 +32,28 @@ def _build_chat_model(config: AuditingConfig, model_name: str, *, temperature: f
         temperature=temperature,
         timeout=config.timeout_sec,
         max_retries=2,
+        extra_body=extra_body,
     )
 
 
 def create_strong_llm(config: AuditingConfig) -> ChatOpenAI:
-    """Strong / Frontier model for `Plan` (Coverage) and `Verify` (Precision + Multimodal)."""
-    return _build_chat_model(config, config.strong_model, temperature=0.0)
+    """Strong / High-thinking model for `Plan` (Coverage) and `Verify` (Precision + Multimodal)."""
+    return _build_chat_model(
+        config,
+        config.strong_model,
+        reasoning_effort=config.strong_reasoning_effort,
+        temperature=0.0,
+    )
 
 
 def create_fast_llm(config: AuditingConfig) -> ChatOpenAI:
-    """Fast / Lightweight model for `Trace` Mini-Agent tool-calling loop."""
-    return _build_chat_model(config, config.fast_model, temperature=0.0)
+    """Fast / Low-thinking model for `Trace` Mini-Agent tool-calling loop."""
+    return _build_chat_model(
+        config,
+        config.fast_model,
+        reasoning_effort=config.fast_reasoning_effort,
+        temperature=0.0,
+    )
 
 
 def resolve_image_file(runs_root: Path, doc_id: str, image_path: str | None) -> Path | None:
