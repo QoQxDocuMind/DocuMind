@@ -12,7 +12,50 @@ from backend.auditing.prompts import TRACE_SYSTEM_PROMPT
 from backend.auditing.schemas import CandidateConflict
 from backend.auditing.tools import create_trace_tools
 from backend.indexing.config import IndexingConfig
+from backend.indexing.db import get_connection
 from backend.indexing.embedder import Embedder
+
+
+def _prefetch_seed_units(
+    index_config: IndexingConfig,
+    document_set_id: str,
+    seed_unit_ids: list[str],
+    *,
+    max_units: int = 12,
+    max_chars_per_unit: int = 1200,
+) -> list[dict[str, Any]]:
+    """Pre-load raw content of `seed_unit_ids` in a single SQL query (0 tool calls)."""
+    cleaned = [str(u).strip() for u in (seed_unit_ids or []) if str(u).strip()][:max_units]
+    if not cleaned:
+        return []
+    try:
+        with get_connection(index_config.database_url) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT unit_id, doc_id, unit_type, heading_path, raw_content, table_block_id, is_deprecated
+                    FROM units
+                    WHERE document_set_id = %s
+                      AND unit_id = ANY(%s)
+                    ORDER BY doc_id ASC, unit_order ASC
+                    """,
+                    (document_set_id, cleaned),
+                )
+                rows = cur.fetchall()
+        return [
+            {
+                "unit_id": r[0],
+                "doc_id": r[1],
+                "unit_type": r[2],
+                "heading_path": list(r[3] or []),
+                "raw_content": str(r[4] or "")[:max_chars_per_unit],
+                "table_block_id": r[5],
+                "is_deprecated": bool(r[6]),
+            }
+            for r in rows
+        ]
+    except Exception:
+        return []
 
 
 def make_trace_node(
@@ -44,10 +87,22 @@ def make_trace_node(
             )
         elif isinstance(topic, dict):
             topic_id = str(topic.get("topic_id") or "topic")
+            preloaded = _prefetch_seed_units(
+                index_config,
+                set_id,
+                list(topic.get("seed_unit_ids") or []),
+            )
             user_prompt = (
                 f"Investigate this AuditTopic and submit all plausible conflict candidates:\n"
                 f"{json.dumps(topic, ensure_ascii=False)}"
             )
+            if preloaded:
+                user_prompt += (
+                    "\n\nPre-loaded Seed Units (already fetched from DB — inspect ALL of them carefully first; "
+                    "use `search_hybrid` only to find additional missing docs/codes, `expand_context` only if you need "
+                    "surrounding notes/comments/neighbors, and `query_table` for large tables):\n"
+                    f"{json.dumps(preloaded, ensure_ascii=False)}"
+                )
         else:
             return {"candidates": []}
 

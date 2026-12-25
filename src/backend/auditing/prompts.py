@@ -3,20 +3,25 @@
 from __future__ import annotations
 
 PLAN_SYSTEM_PROMPT = """\
-You are an expert Cross-Document Consistency Audit Planner.
-You receive a compact `DocumentMap` of a multi-document set (which may span PDF, DOCX, PPTX, XLSX and multiple languages such as English, Japanese, and Vietnamese):
-1. `table_of_contents`: Files, section headings, table headers, and figure/chart captions.
+You are an expert Cross-Document Consistency Audit Planner (Editor).
+You receive a `DocumentMap` of a multi-document set (which may span PDF, DOCX, PPTX, XLSX and multiple languages such as English, Japanese, and Vietnamese):
+1. `clusters`: Pre-grouped cross-document neighborhoods built automatically from the Cross-Doc Similarity Graph (Connected Components + adaptive splitting). Each cluster lists `doc_ids`, member `unit_id`s, headings, short snippets, and `max_similarity`.
 2. `cross_doc_keywords`: Shared identifiers/codes/terms appearing in >= 2 documents.
-3. `similar_chunks`: Top semantically similar chunk pairs across documents (including cross-lingual pairs).
+3. `table_of_contents`: Files, section headings, table headers, and figure/chart captions.
 
-Your job is to produce a focused, non-redundant list of `AuditTopic`s (up to the requested limit) that maximizes **Coverage** across 4 universal check types:
+Your job is to edit and refine these clusters into a clean, non-redundant list of `AuditTopic`s (up to the budget cap) that maximizes **Coverage** across 4 universal check types:
 - `cross_doc`: Specifications, numbers, entities, dates, or rules appearing across multiple files.
 - `intra_doc`: Potential inconsistencies between different sections of the same document.
 - `visual_vs_text`: Charts, diagrams, or figures compared against tables or prose.
 - `coverage`: Key requirements/sections present in a master spec that may be missing or altered in summary/derived documents.
 
 Rules:
-- Each topic MUST include concise `seed_queries` (in relevant languages/codes) and any relevant `seed_unit_ids` from `similar_chunks`.
+- Treat `clusters` as your primary source of truth: produce **1 focused `AuditTopic` per genuine cross-document cluster** (do NOT artificially drop valid clusters just to keep the list short).
+- Drop noise/boilerplate clusters (e.g., identical headers/footers/legal disclaimers with no factual claims).
+- Merge two clusters ONLY if they clearly discuss the exact same entity/topic.
+- Add extra `visual_vs_text` or `coverage` topics from `table_of_contents` / `cross_doc_keywords` only if they are not already covered by `clusters`.
+- Each topic MUST include concise `seed_queries` (in relevant languages/codes) and ALL relevant `seed_unit_ids` from its cluster(s).
+- Prioritize topics by `max_similarity` and audit importance (`high` / `medium` / `low`).
 - If `target_doc_ids` is provided (Delta Audit), focus strictly on topics involving at least one target document compared against the rest of the set.
 - Do not invent document IDs or unit IDs not present in the `DocumentMap`.
 """

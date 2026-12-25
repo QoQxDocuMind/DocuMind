@@ -9,7 +9,14 @@ from typing import Any
 from backend.indexing.config import IndexingConfig
 from backend.indexing.db import get_connection
 from backend.indexing.embedder import Embedder
-from backend.indexing.schemas import DocumentMap, SearchHit, SimilarChunkPair, UnitContext
+from backend.indexing.schemas import (
+    ClusterMember,
+    DocumentMap,
+    SearchHit,
+    SimilarChunkPair,
+    TopicCluster,
+    UnitContext,
+)
 from backend.indexing.tokenizer import tokenize_for_bm25
 
 _NOISY_KEYWORD_RE = re.compile(r"^[\d.,:/\-]+$")
@@ -270,17 +277,138 @@ def query_table(
             ]
 
 
+def _connected_components(
+    node_ids: set[str],
+    edges: list[tuple[str, str, float]],
+) -> list[tuple[set[str], list[tuple[str, str, float]]]]:
+    """Find connected components (nodes + internal edges) of an undirected similarity graph."""
+    adj: dict[str, list[tuple[str, float]]] = defaultdict(list)
+    for u, v, w in edges:
+        adj[u].append((v, w))
+        adj[v].append((u, w))
+
+    visited: set[str] = set()
+    comps: list[tuple[set[str], list[tuple[str, str, float]]]] = []
+    for start in node_ids:
+        if start in visited:
+            continue
+        stack = [start]
+        comp_nodes: set[str] = set()
+        while stack:
+            cur = stack.pop()
+            if cur in visited:
+                continue
+            visited.add(cur)
+            comp_nodes.add(cur)
+            for nxt, _ in adj.get(cur, ()):
+                if nxt not in visited:
+                    stack.append(nxt)
+        comp_edges = [(u, v, w) for (u, v, w) in edges if u in comp_nodes and v in comp_nodes]
+        comps.append((comp_nodes, comp_edges))
+    return comps
+
+
+def _split_oversized_component(
+    comp_nodes: set[str],
+    comp_edges: list[tuple[str, str, float]],
+    *,
+    max_cluster_size: int,
+    depth: int = 0,
+) -> list[tuple[set[str], list[tuple[str, str, float]]]]:
+    """Adaptively split a snowballed cluster (> max_cluster_size) by raising its edge threshold."""
+    if len(comp_nodes) <= max_cluster_size or not comp_edges or depth >= 3:
+        return [(comp_nodes, comp_edges)]
+
+    weights = [w for _, _, w in comp_edges]
+    lo, hi = min(weights), max(weights)
+    if hi - lo < 1e-4:
+        return [(comp_nodes, comp_edges)]
+
+    cutoff = lo + (hi - lo) * 0.45
+    tighter_edges = [(u, v, w) for (u, v, w) in comp_edges if w >= cutoff]
+    if not tighter_edges or len(tighter_edges) == len(comp_edges):
+        return [(comp_nodes, comp_edges)]
+
+    active_nodes = {u for u, _, _ in tighter_edges} | {v for _, v, _ in tighter_edges}
+    sub_comps = _connected_components(active_nodes, tighter_edges)
+    out: list[tuple[set[str], list[tuple[str, str, float]]]] = []
+    for sn, se in sub_comps:
+        out.extend(_split_oversized_component(sn, se, max_cluster_size=max_cluster_size, depth=depth + 1))
+    return out
+
+
+def _build_similarity_clusters(
+    pairs: list[SimilarChunkPair],
+    *,
+    max_cluster_size: int = 15,
+    max_clusters: int = 50,
+) -> list[TopicCluster]:
+    """Group cross-doc `SimilarChunkPair`s into dynamic `TopicCluster`s via graph components."""
+    if not pairs:
+        return []
+
+    node_meta: dict[str, ClusterMember] = {}
+    edges: list[tuple[str, str, float]] = []
+    for p in pairs:
+        if p.unit_a_id not in node_meta:
+            node_meta[p.unit_a_id] = ClusterMember(
+                unit_id=p.unit_a_id,
+                doc_id=p.doc_a,
+                heading_path=p.heading_a,
+                snippet=p.snippet_a,
+            )
+        if p.unit_b_id not in node_meta:
+            node_meta[p.unit_b_id] = ClusterMember(
+                unit_id=p.unit_b_id,
+                doc_id=p.doc_b,
+                heading_path=p.heading_b,
+                snippet=p.snippet_b,
+            )
+        edges.append((p.unit_a_id, p.unit_b_id, p.similarity))
+
+    raw_comps = _connected_components(set(node_meta.keys()), edges)
+    final_comps: list[tuple[set[str], list[tuple[str, str, float]]]] = []
+    for cn, ce in raw_comps:
+        final_comps.extend(_split_oversized_component(cn, ce, max_cluster_size=max_cluster_size))
+
+    clusters: list[TopicCluster] = []
+    for cn, ce in final_comps:
+        members = sorted((node_meta[uid] for uid in cn), key=lambda m: (m.doc_id, m.unit_id))
+        doc_ids = sorted({m.doc_id for m in members})
+        if len(doc_ids) < 2 or not ce:
+            continue
+        sims = [w for _, _, w in ce]
+        clusters.append(
+            TopicCluster(
+                cluster_id="",
+                doc_ids=doc_ids,
+                members=members[:max_cluster_size],
+                max_similarity=round(max(sims), 4),
+                avg_similarity=round(sum(sims) / len(sims), 4),
+            )
+        )
+
+    clusters.sort(key=lambda c: (c.max_similarity, len(c.doc_ids), c.avg_similarity), reverse=True)
+    capped = clusters[: max(1, max_clusters)]
+    for idx, cl in enumerate(capped, start=1):
+        cl.cluster_id = f"C-{idx:03d}"
+    return capped
+
+
 def build_document_map(
     config: IndexingConfig,
     document_set_id: str,
     *,
     target_doc_ids: list[str] | None = None,
     top_keywords: int = 40,
-    top_pairs: int = 30,
+    top_pairs: int = 100,
     sim_threshold: float | None = None,
     neighbors_per_unit: int = 5,
+    max_edges: int = 500,
+    cluster_max_size: int = 15,
+    max_clusters: int = 50,
 ) -> DocumentMap:
-    """Build `DocumentMap` (`Table of Contents` + `Cross-Doc Keywords` + `Similar Chunks`).
+    """Build `DocumentMap` (`Table of Contents` + `Cross-Doc Keywords` + `Similar Chunks` + `Clusters`).
 
     Supports both Full Audit (`target_doc_ids=None`) and Delta Audit (`target_doc_ids=[new_docs]`).
     """
@@ -322,18 +450,18 @@ def build_document_map(
                     "target_ids": target_doc_ids,
                     "k": max(1, neighbors_per_unit),
                     "thresh": eff_thresh,
-                    "limit": max(1, top_pairs * 2),
+                    "limit": max(top_pairs * 2, max_edges),
                 },
             )
             seen_pairs: set[tuple[str, str]] = set()
-            similar_chunks: list[SimilarChunkPair] = []
+            all_pairs: list[SimilarChunkPair] = []
             related_old_docs: set[str] = set()
             for r in cur.fetchall():
                 key = (min(r[0], r[4]), max(r[0], r[4]))
                 if key in seen_pairs:
                     continue
                 seen_pairs.add(key)
-                similar_chunks.append(
+                all_pairs.append(
                     SimilarChunkPair(
                         unit_a_id=r[0],
                         doc_a=r[1],
@@ -348,8 +476,15 @@ def build_document_map(
                 )
                 related_old_docs.add(r[1])
                 related_old_docs.add(r[5])
-                if len(similar_chunks) >= top_pairs:
+                if len(all_pairs) >= max_edges:
                     break
+
+            clusters = _build_similarity_clusters(
+                all_pairs,
+                max_cluster_size=cluster_max_size,
+                max_clusters=max_clusters,
+            )
+            similar_chunks = all_pairs[:top_pairs]
 
             # 2. Cross-Doc Keywords (tokens appearing in >= 2 distinct documents)
             cur.execute(
@@ -422,4 +557,5 @@ def build_document_map(
         table_of_contents=toc,
         cross_doc_keywords=cross_doc_keywords,
         similar_chunks=similar_chunks,
+        clusters=clusters,
     )

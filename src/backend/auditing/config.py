@@ -17,6 +17,16 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _env_float(name: str, default: float) -> float:
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
 def _env_bool(name: str, default: bool = False) -> bool:
     raw = (os.getenv(name) or "").strip().lower()
     if not raw:
@@ -39,9 +49,13 @@ class AuditingConfig:
     max_concurrency: int = 5
     require_plan_approval: bool = False
 
-    max_topics: int = 12
+    max_topics_cap: int = 150
+    plan_batch_size: int = 35
     top_keywords: int = 40
-    top_similar_pairs: int = 30
+    top_similar_pairs: int = 150
+    cluster_sim_threshold: float = 0.72
+    cluster_max_size: int = 15
+    cluster_max_edges: int = 2000
 
     outputs_root: Path = Path("data/outputs/audits")
     runs_root: Path = Path("data/outputs/runs")
@@ -66,6 +80,11 @@ class AuditingConfig:
             verify_max_retries=max(0, _env_int("AUDIT_VERIFY_MAX_RETRIES", 1)),
             max_concurrency=max(1, _env_int("AUDIT_MAX_CONCURRENCY", 5)),
             require_plan_approval=_env_bool("AUDIT_REQUIRE_PLAN_APPROVAL", False),
+            max_topics_cap=max(1, _env_int("AUDIT_MAX_TOPICS_CAP", 150)),
+            plan_batch_size=max(5, _env_int("AUDIT_PLAN_BATCH_SIZE", 35)),
+            cluster_sim_threshold=_env_float("AUDIT_CLUSTER_SIM_THRESHOLD", 0.72),
+            cluster_max_size=max(3, _env_int("AUDIT_CLUSTER_MAX_SIZE", 15)),
+            cluster_max_edges=max(100, _env_int("AUDIT_CLUSTER_MAX_EDGES", 2000)),
             outputs_root=repo_root / "data" / "outputs" / "audits",
             runs_root=repo_root / "data" / "outputs" / "runs",
         )

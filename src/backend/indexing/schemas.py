@@ -112,12 +112,28 @@ class SimilarChunkPair(BaseModel):
     similarity: float
 
 
+class ClusterMember(BaseModel):
+    unit_id: str
+    doc_id: str
+    heading_path: list[str] = Field(default_factory=list)
+    snippet: str
+
+
+class TopicCluster(BaseModel):
+    cluster_id: str
+    doc_ids: list[str] = Field(default_factory=list)
+    members: list[ClusterMember] = Field(default_factory=list)
+    max_similarity: float
+    avg_similarity: float
+
+
 class DocumentMap(BaseModel):
     document_set_id: str
     target_doc_ids: list[str] | None = None
     table_of_contents: list[dict[str, Any]] = Field(default_factory=list)
     cross_doc_keywords: list[dict[str, Any]] = Field(default_factory=list)
     similar_chunks: list[SimilarChunkPair] = Field(default_factory=list)
+    clusters: list[TopicCluster] = Field(default_factory=list)
 
 
 class IndexResult(BaseModel):
