@@ -7,10 +7,11 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import HumanMessage
 from langgraph.types import interrupt
 
 from backend.auditing.config import AuditingConfig
+from backend.auditing.llm import build_cached_system_message
 from backend.auditing.prompts import PLAN_SYSTEM_PROMPT
 from backend.auditing.schemas import AuditState, PlanOutput
 from backend.indexing.config import IndexingConfig
@@ -115,7 +116,7 @@ def make_plan_node(
             f"DocumentMap JSON:\n{json.dumps(payload, ensure_ascii=False)}"
         )
         plan_out: PlanOutput = structured_planner.invoke(
-            [SystemMessage(content=PLAN_SYSTEM_PROMPT), HumanMessage(content=user_prompt)]
+            [build_cached_system_message(PLAN_SYSTEM_PROMPT), HumanMessage(content=user_prompt)]
         )
         return [t.model_dump() for t in (plan_out.topics or [])[:batch_cap]]
 

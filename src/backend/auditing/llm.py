@@ -7,7 +7,7 @@ import mimetypes
 from pathlib import Path
 from typing import Any
 
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 
 from backend.auditing.config import AuditingConfig
@@ -65,6 +65,13 @@ def resolve_image_file(runs_root: Path, doc_id: str, image_path: str | None) -> 
         return p
     cand = runs_root / doc_id / image_path.lstrip("/\\")
     return cand if cand.is_file() else None
+
+
+def build_cached_system_message(text: str) -> SystemMessage:
+    """Build a `SystemMessage` with Anthropic/OpenRouter ephemeral prompt caching (`cache_control`)."""
+    return SystemMessage(
+        content=[{"type": "text", "text": text, "cache_control": {"type": "ephemeral"}}]
+    )
 
 
 def build_multimodal_human_message(

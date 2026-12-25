@@ -5,9 +5,10 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import HumanMessage, ToolMessage
 
 from backend.auditing.config import AuditingConfig
+from backend.auditing.llm import build_cached_system_message
 from backend.auditing.prompts import TRACE_SYSTEM_PROMPT
 from backend.auditing.schemas import CandidateConflict
 from backend.auditing.tools import create_trace_tools
@@ -112,7 +113,7 @@ def make_trace_node(
         llm_with_tools = fast_llm.bind_tools(tools)
 
         messages: list[Any] = [
-            SystemMessage(content=TRACE_SYSTEM_PROMPT),
+            build_cached_system_message(TRACE_SYSTEM_PROMPT),
             HumanMessage(content=user_prompt),
         ]
 

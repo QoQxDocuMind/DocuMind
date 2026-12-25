@@ -38,7 +38,7 @@ def _env_bool(name: str, default: bool = False) -> bool:
 class AuditingConfig:
     strong_model: str = "anthropic/claude-haiku-5.5"
     fast_model: str = "anthropic/claude-haiku-5.5"
-    strong_reasoning_effort: str = "high"
+    strong_reasoning_effort: str = "medium"
     fast_reasoning_effort: str = "low"
     api_base_url: str = "https://openrouter.ai/api/v1"
     api_key: str = ""
@@ -72,7 +72,7 @@ class AuditingConfig:
         return cls(
             strong_model=(os.getenv("AUDIT_STRONG_MODEL") or default_model).strip(),
             fast_model=(os.getenv("AUDIT_FAST_MODEL") or default_model).strip(),
-            strong_reasoning_effort=(os.getenv("AUDIT_STRONG_THINKING") or "high").strip().lower(),
+            strong_reasoning_effort=(os.getenv("AUDIT_STRONG_THINKING") or "medium").strip().lower(),
             fast_reasoning_effort=(os.getenv("AUDIT_FAST_THINKING") or "low").strip().lower(),
             api_base_url=(os.getenv("OPENROUTER_BASE_URL") or "https://openrouter.ai/api/v1").strip().rstrip("/"),
             api_key=api_key,
