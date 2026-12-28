@@ -12,8 +12,12 @@ from backend.indexing.config import IndexingConfig
 
 @contextmanager
 def get_connection(dsn: str, *, autocommit: bool = False) -> Iterator[psycopg.Connection]:
-    """Open a psycopg connection to ParadeDB."""
+    """Open a psycopg connection to ParadeDB (with benign JoinScan planner warnings silenced)."""
     with psycopg.connect(dsn, autocommit=autocommit) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SET paradedb.planner_warnings = 'off';")
+        if not autocommit:
+            conn.commit()
         yield conn
 
 

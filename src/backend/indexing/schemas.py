@@ -105,10 +105,12 @@ class SimilarChunkPair(BaseModel):
     doc_a: str
     heading_a: list[str] = Field(default_factory=list)
     snippet_a: str
+    is_deprecated_a: bool = False
     unit_b_id: str
     doc_b: str
     heading_b: list[str] = Field(default_factory=list)
     snippet_b: str
+    is_deprecated_b: bool = False
     similarity: float
 
 
@@ -117,6 +119,7 @@ class ClusterMember(BaseModel):
     doc_id: str
     heading_path: list[str] = Field(default_factory=list)
     snippet: str
+    is_deprecated: bool = False
 
 
 class TopicCluster(BaseModel):
@@ -134,6 +137,7 @@ class DocumentMap(BaseModel):
     cross_doc_keywords: list[dict[str, Any]] = Field(default_factory=list)
     similar_chunks: list[SimilarChunkPair] = Field(default_factory=list)
     clusters: list[TopicCluster] = Field(default_factory=list)
+    large_tables: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class IndexResult(BaseModel):
