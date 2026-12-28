@@ -39,6 +39,4 @@ data/inputs/uploads/
 data/inputs/QoQ
 data/inputs/demo/smoke
 
-data/outputs/runs/*
-!data/outputs/runs/.gitkeep
-data/outputs/baselines/
+data/outputs/

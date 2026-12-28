@@ -1,7 +1,8 @@
-"""Entry points for `backend.auditing` (`run_audit` and HITL `resume_audit`)."""
+"""Entry points for `backend.auditing` (`run_audit` and HITL `resume_audit`) with bounded checkpointer memory."""
 
 from __future__ import annotations
 
+from collections import deque
 from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
@@ -16,8 +17,27 @@ from backend.auditing.schemas import AuditReport
 from backend.indexing.config import IndexingConfig
 from backend.indexing.embedder import Embedder, create_embedder
 
-# Shared in-memory checkpointer for HITL `require_plan_approval` resume within the same process
-_DEFAULT_CHECKPOINTER = MemorySaver()
+# Shared in-memory checkpointer ONLY for HITL `require_plan_approval=True` runs awaiting resume
+_HITL_CHECKPOINTER = MemorySaver()
+_HITL_ACTIVE_THREADS: deque[str] = deque()
+_MAX_HITL_THREADS = 32
+
+
+def _evict_checkpointer_thread(cp: Any, thread_id: str) -> None:
+    """Release stored checkpoints for a completed `thread_id` so long-running servers never leak RAM."""
+    if hasattr(cp, "delete_thread"):
+        try:
+            cp.delete_thread(thread_id)
+            return
+        except Exception:
+            pass
+    storage = getattr(cp, "storage", None)
+    if isinstance(storage, dict):
+        storage.pop(thread_id, None)
+    writes = getattr(cp, "writes", None)
+    if isinstance(writes, dict):
+        for k in [k for k in writes if isinstance(k, tuple) and k and k[0] == thread_id]:
+            writes.pop(k, None)
 
 
 def _make_run_id(document_set_id: str) -> str:
@@ -38,19 +58,26 @@ def run_audit(
     checkpointer: Any | None = None,
     run_id: str | None = None,
 ) -> dict[str, Any]:
-    """Run Full (`target_doc_ids=None`) or Delta (`target_doc_ids=[...]`) cross-document audit.
-
-    Returns either:
-    - `{"status": "done", "run_id": ..., "report_path": ..., "report": AuditReport.model_dump()}`
-    - `{"status": "awaiting_plan_approval", "run_id": ..., "topics": [...]}` (when `require_plan_approval=True`)
-    """
+    """Run Full (`target_doc_ids=None`) or Delta (`target_doc_ids=[...]`) cross-document audit."""
     acfg = audit_config or AuditingConfig.from_env()
     icfg = index_config or IndexingConfig.from_env()
     emb = embedder or create_embedder(icfg)
     s_llm = strong_llm or create_strong_llm(acfg)
     f_llm = fast_llm or create_fast_llm(acfg)
-    cp = checkpointer or _DEFAULT_CHECKPOINTER
     rid = run_id or _make_run_id(document_set_id)
+
+    # Use ephemeral local MemorySaver for non-HITL runs so 100% of state memory is freed upon return
+    if checkpointer is not None:
+        cp = checkpointer
+    elif acfg.require_plan_approval:
+        cp = _HITL_CHECKPOINTER
+        _HITL_ACTIVE_THREADS.append(rid)
+        while len(_HITL_ACTIVE_THREADS) > _MAX_HITL_THREADS:
+            old_tid = _HITL_ACTIVE_THREADS.popleft()
+            if old_tid != rid:
+                _evict_checkpointer_thread(_HITL_CHECKPOINTER, old_tid)
+    else:
+        cp = MemorySaver()
 
     app = build_audit_graph(
         audit_config=acfg,
@@ -69,6 +96,8 @@ def run_audit(
         "document_set_id": document_set_id,
         "target_doc_ids": target_doc_ids,
         "candidates": [],
+        "consistent_pairs": [],
+        "inspected_topic_ids": [],
         "verdicts": [],
         "pending_retries": [],
         "retry_count": 0,
@@ -86,6 +115,8 @@ def run_audit(
         }
 
     report_obj = AuditReport.model_validate(result["report"])
+    if checkpointer is None:
+        _evict_checkpointer_thread(cp, rid)
     return {
         "status": "done",
         "run_id": rid,
@@ -111,7 +142,7 @@ def resume_audit(
     emb = embedder or create_embedder(icfg)
     s_llm = strong_llm or create_strong_llm(acfg)
     f_llm = fast_llm or create_fast_llm(acfg)
-    cp = checkpointer or _DEFAULT_CHECKPOINTER
+    cp = checkpointer or _HITL_CHECKPOINTER
 
     app = build_audit_graph(
         audit_config=acfg,
@@ -127,6 +158,8 @@ def resume_audit(
     }
     result = app.invoke(Command(resume=approved_topics), config=invoke_cfg)
     report_obj = AuditReport.model_validate(result["report"])
+    if checkpointer is None:
+        _evict_checkpointer_thread(cp, run_id)
     return {
         "status": "done",
         "run_id": run_id,

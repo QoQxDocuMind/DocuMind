@@ -10,7 +10,7 @@ from langchain_core.tools import BaseTool, tool
 from backend.auditing.schemas import CandidateConflict
 from backend.indexing.config import IndexingConfig
 from backend.indexing.embedder import Embedder
-from backend.indexing.search import expand_context, query_table, search_hybrid
+from backend.indexing.search import expand_context, profile_table, query_table, search_hybrid
 
 
 def create_trace_tools(
@@ -19,6 +19,9 @@ def create_trace_tools(
     document_set_id: str,
     topic_id: str,
     collected_candidates: list[CandidateConflict],
+    *,
+    fetched_context_log: list[dict[str, Any]] | None = None,
+    table_profile_cache: dict[tuple[str, str], dict[str, Any]] | None = None,
 ) -> list[BaseTool]:
     """Create the 4 ParadeDB-backed tools for one `Trace` Mini-Agent invocation."""
 
@@ -26,7 +29,7 @@ def create_trace_tools(
     def _search_hybrid(
         query: str,
         doc_ids: list[str] | None = None,
-        include_deprecated: bool = False,
+        include_deprecated: bool = True,
         top_k: int = 8,
     ) -> str:
         """Search the DocumentSet using BM25 + multilingual vector + RRF hybrid search."""
@@ -49,10 +52,22 @@ def create_trace_tools(
                 "table_block_id": h.table_block_id,
                 "image_path": h.image_path,
                 "is_deprecated": h.is_deprecated,
-                "raw_content": h.raw_content[:1200],
+                "raw_content": h.raw_content[:1400],
             }
             for h in hits
         ]
+        if fetched_context_log is not None:
+            for item in compact[:5]:
+                fetched_context_log.append(
+                    {
+                        "source": "search_hybrid",
+                        "query": query,
+                        "unit_id": item["unit_id"],
+                        "doc_id": item["doc_id"],
+                        "heading_path": item["heading_path"],
+                        "raw_content": item["raw_content"][:900],
+                    }
+                )
         return json.dumps(compact, ensure_ascii=False)
 
     @tool("expand_context")
@@ -69,7 +84,7 @@ def create_trace_tools(
                 "unit_type": ctx.unit.unit_type,
                 "heading_path": ctx.unit.heading_path,
                 "is_deprecated": ctx.unit.is_deprecated,
-                "raw_content": ctx.unit.raw_content[:2000],
+                "raw_content": ctx.unit.raw_content[:2400],
             },
             "doc_global_notes": ctx.doc_global_notes,
             "neighbors": [
@@ -85,17 +100,42 @@ def create_trace_tools(
                 for n in ctx.neighbors[:8]
             ],
         }
+        if fetched_context_log is not None:
+            fetched_context_log.append(
+                {
+                    "source": "expand_context",
+                    "unit_id": ctx.unit.unit_id,
+                    "doc_id": ctx.unit.doc_id,
+                    "doc_global_notes": ctx.doc_global_notes,
+                    "raw_content": ctx.unit.raw_content[:1000],
+                    "neighbors": payload["neighbors"][:4],
+                }
+            )
         return json.dumps(payload, ensure_ascii=False)
 
     @tool("query_table")
     def _query_table(
         doc_id: str,
         table_block_id: str,
+        mode: str = "rows",
         keyword: str = "",
         start_row: int = 0,
         limit: int = 25,
     ) -> str:
-        """Query specific rows of a large table (>200 rows) stored in SQL `table_rows`."""
+        """Inspect a large table (>200 rows) stored in SQL `table_rows`.
+
+        - `mode="profile"`: returns SQL column value distributions (distinct counts + rarest outlier values with `sample_row_index`) across ALL rows in 1 call.
+        - `mode="rows"`: returns specific rows filtered by `keyword` or paginated via `start_row` and `limit`.
+        """
+        if str(mode or "").strip().lower() == "profile":
+            ckey = (doc_id, table_block_id)
+            if table_profile_cache is not None and ckey in table_profile_cache:
+                prof = table_profile_cache[ckey]
+            else:
+                prof = profile_table(index_config, document_set_id, doc_id, table_block_id)
+                if table_profile_cache is not None:
+                    table_profile_cache[ckey] = prof
+            return json.dumps(prof, ensure_ascii=False)
         rows = query_table(
             index_config,
             document_set_id,
@@ -105,13 +145,24 @@ def create_trace_tools(
             start_row=max(0, start_row),
             limit=max(1, min(limit, 50)),
         )
+        if fetched_context_log is not None and rows:
+            fetched_context_log.append(
+                {
+                    "source": "query_table",
+                    "doc_id": doc_id,
+                    "table_block_id": table_block_id,
+                    "keyword": keyword,
+                    "rows": rows[:8],
+                }
+            )
         return json.dumps(rows, ensure_ascii=False)
 
     @tool("submit_candidates")
-    def _submit_candidates(candidates: list[dict[str, str]]) -> str:
-        """Submit candidate conflict pairs for independent verification.
+    def _submit_candidates(candidates: list[dict[str, Any]]) -> str:
+        """Submit evaluated cross-document/intra-document unit pairs.
 
-        Each item must contain: `subject`, `unit_a_id`, `unit_b_id`, `reason`, and optional `value_a`, `value_b`.
+        Each item must contain: `subject`, `unit_a_id`, `unit_b_id`, `reason`, optional `value_a`, `value_b`,
+        and `relation_hint` (`"suspected_conflict"` [default] or `"consistent"`).
         """
         added = 0
         for item in candidates or []:
@@ -119,6 +170,8 @@ def create_trace_tools(
             ub = str(item.get("unit_b_id") or "").strip()
             if not ua or not ub or ua == ub:
                 continue
+            raw_hint = str(item.get("relation_hint") or "suspected_conflict").strip().lower()
+            hint = "consistent" if raw_hint == "consistent" else "suspected_conflict"
             collected_candidates.append(
                 CandidateConflict(
                     topic_id=topic_id,
@@ -128,6 +181,7 @@ def create_trace_tools(
                     reason=str(item.get("reason") or "").strip(),
                     value_a=str(item.get("value_a") or "").strip(),
                     value_b=str(item.get("value_b") or "").strip(),
+                    relation_hint=hint,  # type: ignore[arg-type]
                 )
             )
             added += 1

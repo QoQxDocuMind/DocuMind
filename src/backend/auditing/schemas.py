@@ -9,6 +9,8 @@ from pydantic import BaseModel, Field
 
 CheckType = Literal["cross_doc", "intra_doc", "visual_vs_text", "coverage"]
 VerdictType = Literal["CONFLICT", "OUTDATED", "CONSISTENT", "UNRELATED", "NEEDS_MORE_CONTEXT"]
+FinalVerdictType = Literal["CONFLICT", "OUTDATED", "CONSISTENT", "UNRELATED"]
+RelationHintType = Literal["suspected_conflict", "consistent"]
 SeverityType = Literal["critical", "high", "medium", "low"]
 ConflictCategory = Literal[
     "numeric_mismatch",
@@ -24,6 +26,8 @@ class AuditTopic(BaseModel):
     topic_id: str
     title: str
     check_type: CheckType = "cross_doc"
+    priority: Literal["high", "medium", "low"] = "medium"
+    cluster_id: str = ""
     description: str = ""
     seed_queries: list[str] = Field(default_factory=list)
     seed_unit_ids: list[str] = Field(default_factory=list)
@@ -31,6 +35,7 @@ class AuditTopic(BaseModel):
 
 class PlanOutput(BaseModel):
     topics: list[AuditTopic] = Field(default_factory=list)
+    dropped_cluster_ids: list[str] = Field(default_factory=list)
 
 
 class CandidateConflict(BaseModel):
@@ -41,6 +46,9 @@ class CandidateConflict(BaseModel):
     reason: str
     value_a: str = ""
     value_b: str = ""
+    relation_hint: RelationHintType = "suspected_conflict"
+    retry_round: int = 0
+    supplemental_context: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class VerificationVerdict(BaseModel):
@@ -54,6 +62,20 @@ class VerificationVerdict(BaseModel):
     value_b: str = ""
     confidence: float = Field(default=0.8, ge=0.0, le=1.0)
     follow_up_question: str = ""
+
+
+class FinalVerificationVerdict(BaseModel):
+    """Definitive 4-class verdict schema after follow-up context retrieval (`NEEDS_MORE_CONTEXT` disallowed)."""
+
+    verdict: FinalVerdictType
+    severity: SeverityType = "medium"
+    category: ConflictCategory = "other"
+    subject: str = ""
+    summary: str = ""
+    explanation: str = ""
+    value_a: str = ""
+    value_b: str = ""
+    confidence: float = Field(default=0.8, ge=0.0, le=1.0)
 
 
 class VerifiedCandidate(BaseModel):
@@ -118,6 +140,20 @@ class RelatedLink(BaseModel):
     relation: Literal["consistent", "related", "conflicting"] = "related"
 
 
+class IssueGroup(BaseModel):
+    group_id: str
+    verdict: Literal["CONFLICT", "OUTDATED"]
+    severity: SeverityType
+    category: ConflictCategory
+    root_unit_id: str
+    root_doc_id: str
+    subject: str
+    summary: str
+    finding_ids: list[str] = Field(default_factory=list)
+    affected_doc_ids: list[str] = Field(default_factory=list)
+    finding_count: int = 1
+
+
 class AuditReport(BaseModel):
     run_id: str
     document_set_id: str
@@ -126,6 +162,7 @@ class AuditReport(BaseModel):
     summary: dict[str, Any] = Field(default_factory=dict)
     topics: list[AuditTopic] = Field(default_factory=list)
     findings: list[AuditFinding] = Field(default_factory=list)
+    issue_groups: list[IssueGroup] = Field(default_factory=list)
     related_links: list[RelatedLink] = Field(default_factory=list)
     matrix: list[MatrixRow] = Field(default_factory=list)
     limitations: list[str] = Field(default_factory=list)
@@ -145,6 +182,8 @@ class AuditState(TypedDict, total=False):
     document_map: dict[str, Any]
     topics: list[dict[str, Any]]
     candidates: Annotated[list[dict[str, Any]], operator.add]
+    consistent_pairs: Annotated[list[dict[str, Any]], operator.add]
+    inspected_topic_ids: Annotated[list[str], operator.add]
     verdicts: Annotated[list[dict[str, Any]], operator.add]
     pending_retries: list[dict[str, Any]]
     retry_count: int

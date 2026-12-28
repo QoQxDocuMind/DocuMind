@@ -46,15 +46,16 @@ class AuditingConfig:
 
     trace_max_steps: int = 5
     verify_max_retries: int = 1
-    max_concurrency: int = 5
+    max_concurrency: int = 8
     require_plan_approval: bool = False
 
     max_topics_cap: int = 150
     plan_batch_size: int = 35
+    plan_max_toc_docs: int = 30
     top_keywords: int = 40
-    top_similar_pairs: int = 150
-    cluster_sim_threshold: float = 0.72
-    cluster_max_size: int = 15
+    top_similar_pairs: int = 200
+    cluster_sim_threshold: float = 0.65
+    cluster_max_size: int = 12
     cluster_max_edges: int = 2000
 
     outputs_root: Path = Path("data/outputs/audits")
@@ -78,12 +79,13 @@ class AuditingConfig:
             api_key=api_key,
             trace_max_steps=max(1, _env_int("AUDIT_TRACE_MAX_STEPS", 5)),
             verify_max_retries=max(0, _env_int("AUDIT_VERIFY_MAX_RETRIES", 1)),
-            max_concurrency=max(1, _env_int("AUDIT_MAX_CONCURRENCY", 5)),
+            max_concurrency=max(1, _env_int("AUDIT_MAX_CONCURRENCY", 8)),
             require_plan_approval=_env_bool("AUDIT_REQUIRE_PLAN_APPROVAL", False),
             max_topics_cap=max(1, _env_int("AUDIT_MAX_TOPICS_CAP", 150)),
             plan_batch_size=max(5, _env_int("AUDIT_PLAN_BATCH_SIZE", 35)),
-            cluster_sim_threshold=_env_float("AUDIT_CLUSTER_SIM_THRESHOLD", 0.72),
-            cluster_max_size=max(3, _env_int("AUDIT_CLUSTER_MAX_SIZE", 15)),
+            plan_max_toc_docs=max(5, _env_int("AUDIT_PLAN_MAX_TOC_DOCS", 30)),
+            cluster_sim_threshold=_env_float("AUDIT_CLUSTER_SIM_THRESHOLD", 0.65),
+            cluster_max_size=max(3, _env_int("AUDIT_CLUSTER_MAX_SIZE", 12)),
             cluster_max_edges=max(100, _env_int("AUDIT_CLUSTER_MAX_EDGES", 2000)),
             outputs_root=repo_root / "data" / "outputs" / "audits",
             runs_root=repo_root / "data" / "outputs" / "runs",

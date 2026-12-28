@@ -27,7 +27,7 @@ def build_audit_graph(
     fast_llm: Any,
     checkpointer: Any | None = None,
 ):
-    """Compile the 4-node LangGraph auditing workflow."""
+    """Compile the 4-node cyclic LangGraph auditing workflow."""
     graph = StateGraph(AuditState)
 
     graph.add_node("plan", make_plan_node(audit_config, index_config, strong_llm))
@@ -40,8 +40,16 @@ def build_audit_graph(
         if not topics:
             return "report"
         set_id = state["document_set_id"]
+        target_doc_ids = state.get("target_doc_ids")
         return [
-            Send("trace", {"document_set_id": set_id, "topic": t})
+            Send(
+                "trace",
+                {
+                    "document_set_id": set_id,
+                    "target_doc_ids": target_doc_ids,
+                    "topic": t,
+                },
+            )
             for t in topics
         ]
 
@@ -49,8 +57,16 @@ def build_audit_graph(
         pending = state.get("pending_retries") or []
         if pending:
             set_id = state["document_set_id"]
+            target_doc_ids = state.get("target_doc_ids")
             return [
-                Send("trace", {"document_set_id": set_id, "retry_task": rt})
+                Send(
+                    "trace",
+                    {
+                        "document_set_id": set_id,
+                        "target_doc_ids": target_doc_ids,
+                        "retry_task": rt,
+                    },
+                )
                 for rt in pending
             ]
         return "report"
